@@ -8,7 +8,7 @@ version = "1.1.4"
 description = "Universal Feed-Forward Metric 3D Reconstruction"
 readme = "readme.md"
 authors = [{ name = "Nikhil Keetha", email = "keethanikhil@gmail.com" }]
-requires-python = ">=3.10.0"
+requires-python = ">=3.11"
 dependencies = [
     # One CUDA 13.0 wheel: sm_75, sm_80, sm_86, sm_90, sm_100, sm_120.
     # 2.14.1 pulls cuDNN 9.24, which Blackwell convolutions need.
