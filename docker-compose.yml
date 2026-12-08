@@ -1,0 +1,35 @@
+services:
+  mapanything-cli:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: mapanything-pano-cli:latest
+    container_name: mapanything_pano_cli
+    environment:
+      - CHECKPOINT_DIR=/checkpoints
+      - MAP_INPUT=/data/input
+      - MAP_OUTPUT=/data/output
+      - MAP_DEVICE=cuda              # GPU. fp16 on SM75, bf16 on SM80 and newer.
+      - MAP_FOV=90                   # Degrees. The face image, the depth, and K all use this.
+      - MAP_NUM_FACES=10             # Horizon faces. Ceiling and floor are added after these.
+      - MAP_FACE_SIZE=1024           # Square face side in pixels.
+      - MAP_DINO_BATCH=all           # Every face in one DINOv2 forward. A number chunks them.
+      - MAP_MINIBATCH_SIZE=1         # Faces per dense-head pass. Raise when VRAM allows.
+      - MAP_VOXEL_SIZE=0.01          # Meters. 1 cm cloud.
+      - MAP_MAX_DEPTH=50             # Drop points farther than this, in meters.
+      - MAP_IGNORE_CALIBRATION=false # true skips K.
+      - MAP_IGNORE_DEPTH=false       # true skips the face depth.
+      - MAP_IGNORE_POSE=false        # true skips cameraToWorld.
+      - MAP_IGNORE_DEPTH_SCALE=false # true does not mark depth as metric.
+      - MAP_IGNORE_POSE_SCALE=false  # true does not mark poses as metric.
+    volumes:
+      - ./checkpoints:/checkpoints
+      - ./data:/data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    command: ["--input", "/data/input", "--output", "/data/output", "--checkpoint_dir", "/checkpoints"]

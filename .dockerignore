@@ -1,0 +1,40 @@
+# Git
+.git/
+.gitignore
+.github/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Weights and run data (mounted at runtime)
+checkpoints/
+data/
+output/
+outputs/
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.npy
+
+# Not needed to run the panorama script
+benchmarking/
+data_processing/
+bash_scripts/
+hydra/
+wandb/
+.ruff_cache/
+
+# IDE
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.log
