@@ -20,7 +20,7 @@ RUN uv venv /opt/venv
 # The host driver must report CUDA 13.0 or newer.
 RUN uv pip install \
     --python /opt/venv/bin/python \
-    torch==2.14.1 torchvision==0.29.2 \
+    torch==2.14.1 torchvision==0.29.1 \
     --index-url https://download.pytorch.org/whl/cu130
 
 WORKDIR /src

@@ -16,7 +16,7 @@ dependencies = [
     # Windows: install torch from https://download.pytorch.org/whl/cu130
     # (the PyPI Windows wheel is CPU-only).
     "torch==2.14.1",
-    "torchvision==0.29.2",
+    "torchvision==0.29.1",
     "nvidia-cudnn-cu13==9.24.0.43; sys_platform == 'linux'",
     "huggingface_hub",
     "hydra-core",

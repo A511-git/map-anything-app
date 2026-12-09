@@ -105,7 +105,7 @@ conda activate mapanything
 # CUDA 13.0 wheel. One install covers sm_75, sm_80, sm_86, sm_90, sm_100, and sm_120.
 # nvidia-smi must report CUDA 13.0 or newer (driver 580+).
 # On Windows, PyPI torch is CPU-only, so the cu130 index is required.
-pip install torch==2.14.1 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cu130
+pip install torch==2.14.1 torchvision==0.29.1 --index-url https://download.pytorch.org/whl/cu130
 
 # Install MapAnything
 pip install -e .
