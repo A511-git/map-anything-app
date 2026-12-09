@@ -42,11 +42,15 @@ Default face count is 10 around the horizon, then the ceiling, then the floor. F
 | File | What it is |
 |---|---|
 | `pointcloud.ply` | Colored cloud in meters. Default voxel size is 1 cm. |
-| `cameras.json` | Every face: image name, model pose, intrinsics, metric scale. |
+| `cameras.json` | Every face, in one shared view-0 world: image name, model pose, intrinsics, metric scale. |
 | `run.json` | Checkpoint, device, and flags for that run. |
 | `{station}_{id}.jpg` | Extracted face photo. |
 | `{station}_{id}.npy` | Model Z depth for that face. The extracted depth is read during the run, then this file replaces it. |
-| `poses.json` | That station's MapAnything poses. `cameraToWorld` is the model pose in the view-0 frame. |
+| `poses.json` | That station's faces, copied from `cameras.json`. Same view-0 world. `cameraToWorld` is not rebased to the station. |
+
+All stations share that one world. `cameras.json` is the full set. Each `poses.json` is only that station's rows, with the same `cameraToWorld` values. The point cloud uses this frame too.
+
+View 0 is face `0` of the station whose id sorts first. It is not scan-chain index 0. Ids sort A to Z, case-insensitive, and a number inside an id compares as an integer, so `station2` comes before `station10`. That camera sits near the origin. Scan order only controls the order the station folders are written.
 
 ## CLI
 
