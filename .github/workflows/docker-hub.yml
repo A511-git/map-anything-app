@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
 
 env:
-  DOCKERHUB_REPOSITORY: temptravvir/base
+  DOCKERHUB_REPOSITORY: mydockertempprofile/test
 
 jobs:
   build-and-push:
