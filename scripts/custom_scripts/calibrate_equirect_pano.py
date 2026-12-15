@@ -20,12 +20,12 @@ Y-up camera-to-world pose with the panorama at the origin.
 Each face is written for the calibration script, then the station folder is
 replaced with the model outputs:
 
-    {output}/{input_folder}/pointcloud.ply
-    {output}/{input_folder}/cameras.json
-    {output}/{input_folder}/run.json
-    {output}/{input_folder}/intermediate/{stem}/{stem}_{k}.jpg
-    {output}/{input_folder}/intermediate/{stem}/{stem}_{k}.npy
-    {output}/{input_folder}/intermediate/{stem}/poses.json
+    {output}/pointcloud.ply
+    {output}/cameras.json
+    {output}/run.json
+    {output}/intermediate/{stem}/{stem}_{k}.jpg
+    {output}/intermediate/{stem}/{stem}_{k}.npy
+    {output}/intermediate/{stem}/poses.json
 
 The jpg is the extracted face. The npy left beside it is the model's Z depth.
 poses.json is that station's MapAnything poses. K comes from the face size and
@@ -350,11 +350,9 @@ def find_pairs(input_dir: Path) -> List[Tuple[Path, Path]]:
     return pairs
 
 
-def scene_output_dir(output_dir: Path, input_dir: Path) -> Path:
-    folder_name = input_dir.name
-    if not folder_name or output_dir.name.lower() == folder_name.lower():
-        return output_dir
-    return output_dir / folder_name
+def scene_output_dir(output_dir: Path, _input_dir: Path) -> Path:
+    """Use the output folder as given. The input folder name is not appended."""
+    return output_dir
 
 
 def write_faces(
@@ -594,7 +592,7 @@ def main() -> None:
         "-o",
         nargs="+",
         default=["output"],
-        help="Output directory. The input folder name is added inside it.",
+        help="Output directory. Results are written directly into this folder.",
     )
     parser.add_argument(
         "--num_faces",

@@ -21,12 +21,12 @@ Heading falls back to arKitData.originHeading when magneticHeading is missing.
 Stations are written in scanChain.index order. The model sees every face in
 one call. The output looks like this:
 
-    output/inp/pointcloud.ply
-    output/inp/cameras.json
-    output/inp/run.json
-    output/inp/intermediate/UwrTxNwMDP/UwrTxNwMDP_0.jpg
-    output/inp/intermediate/UwrTxNwMDP/UwrTxNwMDP_0.npy
-    output/inp/intermediate/UwrTxNwMDP/poses.json
+    output/pointcloud.ply
+    output/cameras.json
+    output/run.json
+    output/intermediate/UwrTxNwMDP/UwrTxNwMDP_0.jpg
+    output/intermediate/UwrTxNwMDP/UwrTxNwMDP_0.npy
+    output/intermediate/UwrTxNwMDP/poses.json
 
 The jpg is the extracted face. The npy is the model's Z depth. poses.json is
 that station's MapAnything poses.
@@ -204,7 +204,7 @@ def main() -> None:
         "-o",
         nargs="+",
         default=["output"],
-        help="Output directory. The input folder name is added inside it.",
+        help="Output directory. Results are written directly into this folder.",
     )
     parser.add_argument(
         "--num_faces",

@@ -6,7 +6,7 @@
 python scripts/custom_scripts/calibrate_n_equirect_pano.py --input inp --output output
 ```
 
-The scene is written to `output/inp`. If `--output` is already named the same as the input folder, files are written directly in that folder.
+The scene is written directly into the `--output` folder. The input folder name is not added.
 
 ## Input
 
@@ -29,12 +29,12 @@ Each face pose is `R_c2w = front_rotation(heading) @ R_local`, with `t = arKitDa
 ## Output
 
 ```text
-output/inp/pointcloud.ply
-output/inp/cameras.json
-output/inp/run.json
-output/inp/intermediate/UwrTxNwMDP/UwrTxNwMDP_0.jpg
-output/inp/intermediate/UwrTxNwMDP/UwrTxNwMDP_0.npy
-output/inp/intermediate/UwrTxNwMDP/poses.json
+output/pointcloud.ply
+output/cameras.json
+output/run.json
+output/intermediate/UwrTxNwMDP/UwrTxNwMDP_0.jpg
+output/intermediate/UwrTxNwMDP/UwrTxNwMDP_0.npy
+output/intermediate/UwrTxNwMDP/poses.json
 ```
 
 Default face count is 10 around the horizon, then the ceiling, then the floor. Face `0` looks at the station heading. The index goes up from there.
@@ -57,7 +57,7 @@ View 0 is face `0` of the station whose id sorts first. It is not scan-chain ind
 | Flag | Default | Meaning |
 |---|---|---|
 | `--input`, `-i` | required | Input folder. A path with spaces can be several words. |
-| `--output`, `-o` | `output` | Output folder. The input folder name is added inside it. |
+| `--output`, `-o` | `output` | Output folder. Results are written directly into this folder. |
 | `--num_faces` | `10` | Horizon views. Ceiling and floor are added after these. Minimum 2. |
 | `--face_size` | `1024` | Width and height of each square face. Minimum 2. |
 | `--fov` | `90` | Horizontal and vertical field of view in degrees. Must be greater than 0 and less than 180. The face image, the depth, and K all use this value. |
