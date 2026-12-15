@@ -155,6 +155,48 @@ def write_binary_ply(
         vertex_data.tofile(handle)
 
 
+def numpy_voxel_indices(points: np.ndarray, voxel_size: float) -> np.ndarray:
+    """First point in each voxel, in the same order as np.unique on the voxel key."""
+    coords = np.floor(points / voxel_size).astype(np.int32)
+    coords_view = np.ascontiguousarray(coords).view(
+        np.dtype((np.void, coords.dtype.itemsize * 3))
+    )
+    _, unique_indices = np.unique(coords_view, return_index=True)
+    return unique_indices
+
+
+def torch_voxel_indices(points: np.ndarray, voxel_size: float, device):
+    """Same kept points as numpy_voxel_indices. None when the voxel key does not fit."""
+    import torch
+
+    pts = torch.as_tensor(np.ascontiguousarray(points), device=device)
+    coords32 = torch.floor(pts / voxel_size).to(torch.int32)
+    coords64 = coords32.to(torch.int64)
+    shifted = coords64 - coords64.amin(dim=0)
+    span = shifted.amax(dim=0) + 1
+    span_values = [int(span[0]), int(span[1]), int(span[2])]
+    if min(span_values) <= 0 or span_values[0] * span_values[1] * span_values[2] >= 2**63:
+        return None
+    keys = (
+        shifted[:, 0]
+        + span[0] * shifted[:, 1]
+        + (span[0] * span[1]) * shifted[:, 2]
+    )
+    unique_keys, inverse = torch.unique(keys, return_inverse=True, sorted=True)
+    order = torch.arange(keys.shape[0], device=device)
+    first = torch.full(
+        (int(unique_keys.shape[0]),),
+        keys.shape[0],
+        dtype=torch.long,
+        device=device,
+    )
+    first.scatter_reduce_(0, inverse, order, reduce="amin", include_self=True)
+    first_cpu = first.detach().cpu().numpy()
+    kept = np.ascontiguousarray(coords32.detach().cpu().numpy()[first_cpu])
+    key_view = kept.view(np.dtype((np.void, kept.dtype.itemsize * 3))).ravel()
+    return first_cpu[np.argsort(key_view, kind="mergesort")]
+
+
 def export_point_cloud(
     output_path: str,
     points: np.ndarray,
@@ -179,27 +221,39 @@ def export_point_cloud(
     if voxel_size is not None and voxel_size > 0 and len(points) > 0:
         if verbose:
             print(f"Applying voxel downsampling (voxel_size = {voxel_size:.4f} m)...")
+        gpu_indices = None
         try:
-            import open3d as o3d
+            import torch
 
-            pcd = o3d.geometry.PointCloud()
-            pcd.points = o3d.utility.Vector3dVector(points.astype(np.float64))
-            pcd.colors = o3d.utility.Vector3dVector(colors.astype(np.float64) / 255.0)
-            pcd_down = pcd.voxel_down_sample(voxel_size=voxel_size)
-            points = np.asarray(pcd_down.points).astype(np.float32)
-            colors = (np.asarray(pcd_down.colors) * 255.0).clip(0, 255).astype(np.uint8)
-            if verbose:
-                print(f"Point count reduced to {len(points):,} points.")
+            if torch.cuda.is_available():
+                gpu_indices = torch_voxel_indices(points, voxel_size, "cuda")
+                if gpu_indices is not None:
+                    torch.cuda.synchronize()
         except Exception:
-            coords = np.floor(points / voxel_size).astype(np.int32)
-            coords_view = np.ascontiguousarray(coords).view(
-                np.dtype((np.void, coords.dtype.itemsize * 3))
-            )
-            _, unique_indices = np.unique(coords_view, return_index=True)
-            points = points[unique_indices]
-            colors = colors[unique_indices]
+            gpu_indices = None
+        if gpu_indices is not None:
+            points = points[gpu_indices]
+            colors = colors[gpu_indices]
             if verbose:
-                print(f"NumPy voxel grid reduced point count to {len(points):,} points.")
+                print(f"GPU voxel grid reduced point count to {len(points):,} points.")
+        else:
+            try:
+                import open3d as o3d
+
+                pcd = o3d.geometry.PointCloud()
+                pcd.points = o3d.utility.Vector3dVector(points.astype(np.float64))
+                pcd.colors = o3d.utility.Vector3dVector(colors.astype(np.float64) / 255.0)
+                pcd_down = pcd.voxel_down_sample(voxel_size=voxel_size)
+                points = np.asarray(pcd_down.points).astype(np.float32)
+                colors = (np.asarray(pcd_down.colors) * 255.0).clip(0, 255).astype(np.uint8)
+                if verbose:
+                    print(f"Point count reduced to {len(points):,} points.")
+            except Exception:
+                unique_indices = numpy_voxel_indices(points, voxel_size)
+                points = points[unique_indices]
+                colors = colors[unique_indices]
+                if verbose:
+                    print(f"NumPy voxel grid reduced point count to {len(points):,} points.")
 
     if camera_markers is not None:
         m_pts, m_colors = camera_markers
