@@ -32,9 +32,14 @@ Each face pose is `R_c2w = front_rotation(heading) @ R_local`, with `t = arKitDa
 output/pointcloud.ply
 output/cameras.json
 output/run.json
-output/intermediate/UwrTxNwMDP/UwrTxNwMDP_0.jpg
-output/intermediate/UwrTxNwMDP/UwrTxNwMDP_0.npy
-output/intermediate/UwrTxNwMDP/poses.json
+output/poses.json
+output/moge_face_scales.json
+output/map_intermediate/UwrTxNwMDP/UwrTxNwMDP_0.jpg
+output/map_intermediate/UwrTxNwMDP/UwrTxNwMDP_0.npy
+output/map_intermediate/UwrTxNwMDP/poses.json
+output/moge_intermediate/UwrTxNwMDP/UwrTxNwMDP_0.jpg
+output/moge_intermediate/UwrTxNwMDP/UwrTxNwMDP_0.npy
+output/moge_intermediate/UwrTxNwMDP/poses.json
 ```
 
 Default face count is 10 around the horizon, then the ceiling, then the floor. Face `0` looks at the station heading. The index goes up from there.
@@ -44,9 +49,10 @@ Default face count is 10 around the horizon, then the ceiling, then the floor. F
 | `pointcloud.ply` | Colored cloud in meters. Default voxel size is 1 cm. |
 | `cameras.json` | Every face, in one shared view-0 world: image name, model pose, intrinsics, metric scale. |
 | `run.json` | Checkpoint, device, and flags for that run. |
-| `{station}_{id}.jpg` | Extracted face photo. |
-| `{station}_{id}.npy` | Model Z depth for that face. The extracted depth is read during the run, then this file replaces it. |
-| `poses.json` | That station's faces, copied from `cameras.json`. Same view-0 world. `cameraToWorld` is not rebased to the station. |
+| `map_intermediate/{station}/{station}_{id}.npy` | MapAnything network Z depth for that face. |
+| `moge_intermediate/{station}/{station}_{id}.npy` | Split depth, scaled per face to the MapAnything depth. The image and `poses.json` match `map_intermediate`. |
+| `moge_face_scales.json` | Per-face scale. `stations.*.medianScale` is only the median of those scales. It is not applied. |
+| `poses.json` | A copy of `cameras.json` at the scene root. Each station folder also has its own `poses.json`. |
 
 All stations share that one world. `cameras.json` is the full set. Each `poses.json` is only that station's rows, with the same `cameraToWorld` values. The point cloud uses this frame too.
 

@@ -19,17 +19,23 @@ pose comes from helper.front_rotation and the record's origin:
 
 Heading falls back to arKitData.originHeading when magneticHeading is missing.
 Stations are written in scanChain.index order. The model sees every face in
-one call. The output looks like this:
+one call. The split is temporary. The output then has two station folders
+with the same images and the same poses.json. Only the depth .npy differs:
 
     output/pointcloud.ply
     output/cameras.json
     output/run.json
-    output/intermediate/UwrTxNwMDP/UwrTxNwMDP_0.jpg
-    output/intermediate/UwrTxNwMDP/UwrTxNwMDP_0.npy
-    output/intermediate/UwrTxNwMDP/poses.json
+    output/poses.json
+    output/moge_face_scales.json
+    output/map_intermediate/UwrTxNwMDP/UwrTxNwMDP_0.jpg
+    output/map_intermediate/UwrTxNwMDP/UwrTxNwMDP_0.npy
+    output/map_intermediate/UwrTxNwMDP/poses.json
+    output/moge_intermediate/UwrTxNwMDP/UwrTxNwMDP_0.jpg
+    output/moge_intermediate/UwrTxNwMDP/UwrTxNwMDP_0.npy
+    output/moge_intermediate/UwrTxNwMDP/poses.json
 
-The jpg is the extracted face. The npy is the model's Z depth. poses.json is
-that station's MapAnything poses.
+map_intermediate holds MapAnything's network depth. moge_intermediate holds
+the split depth scaled per face to that depth. The jpg and poses.json match.
 
 Usage:
     python scripts/custom_scripts/calibrate_n_equirect_pano.py ^
@@ -40,9 +46,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
 
 repo_root = Path(__file__).resolve().parents[2]
 scripts_dir = Path(__file__).resolve().parent
@@ -52,11 +63,11 @@ if str(scripts_dir) not in sys.path:
     sys.path.insert(0, str(scripts_dir))
 
 from calibrate_equirect_pano import (
-    arrange_station_outputs,
     assert_reference_geometry,
     find_pairs,
     join_path_args,
     natural_sort_key,
+    sampling_device,
     scene_output_dir,
     write_faces,
 )
@@ -106,6 +117,269 @@ def load_stations(input_dir: Path, pairs: List[Tuple[Path, Path]]) -> List[Dict[
     return stations
 
 
+def _find_existing(candidates: List[Path]) -> Optional[Path]:
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def _pose_frames(cameras: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    frames = []
+    for camera in sorted(cameras, key=lambda item: int(item.get("frameIndex") or 0)):
+        frames.append(
+            {
+                "index": camera.get("frameIndex"),
+                "image": camera.get("image"),
+                "metricScale": camera.get("metricScale"),
+                "intrinsicsImage": camera.get("intrinsicsImage"),
+                "cameraToWorld": camera.get("cameraToWorld"),
+            }
+        )
+    return frames
+
+
+def _write_station_poses(station_dir: Path, frames: List[Dict[str, Any]]) -> bool:
+    if not frames:
+        return False
+    payload = {
+        "comment": (
+            "MapAnything calibrated poses for this station. "
+            "cameraToWorld is the model pose in the view-0 frame."
+        ),
+        "frames": frames,
+    }
+    poses_path = station_dir / "poses.json"
+    with poses_path.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2)
+        handle.write("\n")
+    return True
+
+
+def pack_map_station_faces(
+    scene_dir: Path,
+    split_dir: Path,
+    stations: List[Dict[str, Any]],
+    face_count: int,
+) -> Path:
+    """Pack MapAnything's network-resolution depth next to each face image.
+
+    The split writer stores faces at split_dir/{stem}/{stem}_{id}.jpg.
+    """
+    map_dir = scene_dir / "map_intermediate"
+    cameras_path = scene_dir / "cameras.json"
+    by_scene: Dict[str, List[Dict[str, Any]]] = {}
+    if cameras_path.is_file():
+        payload = json.loads(cameras_path.read_text(encoding="utf-8"))
+        for camera in payload.get("cameras") or []:
+            scene_id = str(camera.get("scene") or "")
+            if scene_id:
+                by_scene.setdefault(scene_id, []).append(camera)
+
+    for station in stations:
+        stem = station["job_id"]
+        station_dir = map_dir / stem
+        station_dir.mkdir(parents=True, exist_ok=True)
+        copied_images = 0
+        copied_depths = 0
+        for index in range(face_count):
+            image_src = split_dir / stem / f"{stem}_{index}.jpg"
+            image_dst = station_dir / f"{stem}_{index}.jpg"
+            if image_src.is_file():
+                shutil.copy2(image_src, image_dst)
+                copied_images += 1
+            else:
+                print(f"  {stem}_{index}: face image missing; skipped")
+
+            depth_src = _find_existing(
+                [
+                    scene_dir / "depths" / f"{stem}_{index}_depth.npy",
+                    scene_dir / "depths" / f"{stem}_{index}.npy",
+                ]
+            )
+            if depth_src is not None:
+                shutil.copy2(depth_src, station_dir / f"{stem}_{index}.npy")
+                copied_depths += 1
+            else:
+                print(f"  {stem}_{index}: MapAnything depth missing; skipped")
+
+        wrote_poses = _write_station_poses(station_dir, _pose_frames(by_scene.get(stem, [])))
+        poses_label = "poses.json" if wrote_poses else "missing"
+        if not wrote_poses:
+            print(f"  {stem}/poses.json: MapAnything poses missing; skipped")
+        print(
+            f"  {stem}/  depths={copied_depths}/{face_count}  "
+            f"images={copied_images}/{face_count}  poses={poses_label}"
+        )
+    return map_dir
+
+
+def pack_moge_station_faces(
+    moge_dir: Path,
+    map_dir: Path,
+    split_dir: Path,
+    stations: List[Dict[str, Any]],
+    face_count: int,
+) -> None:
+    """Same station layout as map_intermediate. The .npy is still the split depth."""
+    for station in stations:
+        stem = station["job_id"]
+        station_dir = moge_dir / stem
+        station_dir.mkdir(parents=True, exist_ok=True)
+        map_station = map_dir / stem
+        copied_images = 0
+        copied_depths = 0
+        for index in range(face_count):
+            image_name = f"{stem}_{index}.jpg"
+            image_src = map_station / image_name
+            if image_src.is_file():
+                shutil.copy2(image_src, station_dir / image_name)
+                copied_images += 1
+            else:
+                print(f"  {stem}_{index}: face image missing; skipped")
+
+            depth_src = split_dir / stem / f"{stem}_{index}.npy"
+            if depth_src.is_file():
+                shutil.copy2(depth_src, station_dir / f"{stem}_{index}.npy")
+                copied_depths += 1
+            else:
+                print(f"  {stem}_{index}: split depth missing; skipped")
+
+        poses_src = map_station / "poses.json"
+        if poses_src.is_file():
+            shutil.copy2(poses_src, station_dir / "poses.json")
+            poses_label = "poses.json"
+        else:
+            poses_label = "missing"
+            print(f"  {stem}/poses.json: MapAnything poses missing; skipped")
+        print(
+            f"  {stem}/  depths={copied_depths}/{face_count}  "
+            f"images={copied_images}/{face_count}  poses={poses_label}"
+        )
+
+
+def scale_face_depth(moge, ma, *, min_depth: float = 0.1, min_overlap: int = 100):
+    """Median-scale one full-resolution MoGe depth onto a MapAnything depth.
+
+    Both tensors stay on moge's device. The returned depth keeps moge's shape.
+    None means the face was skipped.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    moge = moge.to(dtype=torch.float32)
+    ma = ma.to(device=moge.device, dtype=torch.float32)
+    if tuple(moge.shape) != tuple(ma.shape):
+        moge_resized = F.interpolate(
+            moge[None, None],
+            size=ma.shape[-2:],
+            mode="bilinear",
+            align_corners=False,
+        )[0, 0]
+    else:
+        moge_resized = moge
+    valid = (
+        (ma > min_depth)
+        & (moge_resized > min_depth)
+        & torch.isfinite(ma)
+        & torch.isfinite(moge_resized)
+    )
+    overlap = int(valid.sum().item())
+    if overlap < min_overlap:
+        return None
+    ratio = ma[valid] / moge_resized[valid]
+    scale = torch.quantile(ratio, 0.5)
+    scale_value = float(scale)
+    if not (0.05 < scale_value < 50.0):
+        return None
+    scaled = moge * scale
+    scaled = torch.where(torch.isfinite(scaled) & (scaled > 0.0), scaled, torch.zeros_like(scaled))
+    return {
+        "scaled": scaled,
+        "scale": scale_value,
+        "overlap": overlap,
+        "mogeMedian": float(torch.median(moge_resized[valid])),
+        "mapAnythingMedian": float(torch.median(ma[valid])),
+    }
+
+
+def scale_moge_faces_to_mapanything(
+    moge_dir: Path,
+    map_dir: Path,
+    scene_dir: Path,
+    stations: List[Dict[str, Any]],
+    face_count: int,
+    *,
+    moge_depths: Optional[Dict[str, np.ndarray]] = None,
+    device: Optional[str] = None,
+    min_depth: float = 0.1,
+    min_overlap: int = 100,
+) -> Dict[str, Any]:
+    """Scale each MoGe face on the sampling device and write that .npy once."""
+    import torch
+
+    torch_device = sampling_device(device)
+    report: Dict[str, Any] = {"faces": {}, "stations": {}}
+    for station in stations:
+        stem = station["job_id"]
+        face_scales: List[float] = []
+        for index in range(face_count):
+            key = f"{stem}_{index}"
+            moge_path = moge_dir / stem / f"{key}.npy"
+            ma_path = map_dir / stem / f"{key}.npy"
+            if moge_depths is not None and key in moge_depths:
+                moge_np = moge_depths[key]
+            elif moge_path.is_file():
+                moge_np = np.load(moge_path)
+            else:
+                print(f"  {key}: MoGe face missing; skipped")
+                continue
+            if not ma_path.is_file():
+                print(f"  {key}: MapAnything depth missing; skipped")
+                continue
+
+            result = scale_face_depth(
+                torch.as_tensor(np.asarray(moge_np), device=torch_device),
+                torch.as_tensor(np.asarray(np.load(ma_path)), device=torch_device),
+                min_depth=min_depth,
+                min_overlap=min_overlap,
+            )
+            if result is None:
+                print(f"  {key}: scale skipped")
+                continue
+
+            scaled = result["scaled"].detach().cpu().numpy().astype(np.float32)
+            moge_path.parent.mkdir(parents=True, exist_ok=True)
+            np.save(moge_path, scaled)
+            face_scales.append(result["scale"])
+            report["faces"][key] = {
+                "scale": result["scale"],
+                "overlap": result["overlap"],
+                "mogeMedian": result["mogeMedian"],
+                "mapAnythingMedian": result["mapAnythingMedian"],
+                "mapAnythingPath": str(ma_path),
+            }
+            print(
+                f"  {key}.npy  scale={result['scale']:.4f}  "
+                f"moge_med={result['mogeMedian']:.3f}  "
+                f"ma_med={result['mapAnythingMedian']:.3f}"
+            )
+
+        if face_scales:
+            report["stations"][stem] = {
+                "medianScale": float(np.median(face_scales)),
+                "meanScale": float(np.mean(face_scales)),
+                "numFaces": len(face_scales),
+            }
+
+    scales_path = scene_dir / "moge_face_scales.json"
+    with scales_path.open("w", encoding="utf-8") as handle:
+        json.dump(report, handle, indent=2)
+        handle.write("\n")
+    print(f"Saved face scales -> {scales_path}")
+    return report
+
+
 def split_and_calibrate(
     input_dir: Path,
     output_dir: Path,
@@ -138,55 +412,77 @@ def split_and_calibrate(
     pairs = find_pairs(input_dir)
     stations = load_stations(input_dir, pairs)
     scene_dir = scene_output_dir(output_dir, input_dir)
-    intermediate_dir = scene_dir / "intermediate"
-    intermediate_dir.mkdir(parents=True, exist_ok=True)
-    view_count = len(stations) * (num_faces + 2)
+    scene_dir.mkdir(parents=True, exist_ok=True)
+    map_dir = scene_dir / "map_intermediate"
+    moge_dir = scene_dir / "moge_intermediate"
+    face_count = num_faces + 2
+    view_count = len(stations) * face_count
 
     print(
         f"Splitting {len(stations)} panorama(s) into {num_faces} horizon faces "
         f"plus ceiling and floor ({view_count} views), "
         f"at {face_size}px, {fov_deg:.1f} deg FOV."
     )
-    print(f"Intermediate: {intermediate_dir}")
     loaded_faces: Dict[Path, Tuple[np.ndarray, np.ndarray]] = {}
-    for station in stations:
-        chain = station["scan_index"]
-        chain_label = str(chain) if chain < 999999 else "none"
-        print(f"{station['image_path'].name} + {station['depth_path'].name}  scan {chain_label}")
-        loaded_faces.update(
-            write_faces(
-                station["image_path"],
-                station["depth_path"],
-                intermediate_dir,
-                face_size,
-                fov_deg,
-                num_faces,
-                position=station["position"],
-                heading_deg=station["heading"],
-                device=device,
+    with tempfile.TemporaryDirectory(prefix="mapanything_split_") as split_tmp:
+        split_dir = Path(split_tmp)
+        print(f"Split faces: {split_dir}")
+        for station in stations:
+            chain = station["scan_index"]
+            chain_label = str(chain) if chain < 999999 else "none"
+            print(f"{station['image_path'].name} + {station['depth_path'].name}  scan {chain_label}")
+            loaded_faces.update(
+                write_faces(
+                    station["image_path"],
+                    station["depth_path"],
+                    split_dir,
+                    face_size,
+                    fov_deg,
+                    num_faces,
+                    position=station["position"],
+                    heading_deg=station["heading"],
+                    device=device,
+                )
             )
-        )
 
-    run_calibration(
-        input_dir=intermediate_dir,
-        output_dir=scene_dir,
-        voxel_size=voxel_size,
-        dense=dense,
-        max_depth=max_depth,
-        minibatch_size=minibatch_size,
-        dino_batch=dino_batch,
-        model_name=model_name,
-        checkpoint_dir=checkpoint_dir,
+        run_calibration(
+            input_dir=split_dir,
+            output_dir=scene_dir,
+            voxel_size=voxel_size,
+            dense=dense,
+            max_depth=max_depth,
+            minibatch_size=minibatch_size,
+            dino_batch=dino_batch,
+            model_name=model_name,
+            checkpoint_dir=checkpoint_dir,
+            device=device,
+            ignore_calibration_inputs=ignore_calibration_inputs,
+            ignore_depth_inputs=ignore_depth_inputs,
+            ignore_pose_inputs=ignore_pose_inputs,
+            ignore_depth_scale_inputs=ignore_depth_scale_inputs,
+            ignore_pose_scale_inputs=ignore_pose_scale_inputs,
+            correct_pose=False,
+            loaded_faces=loaded_faces,
+        )
+        print(f"Packing MapAnything faces -> {map_dir}")
+        pack_map_station_faces(scene_dir, split_dir, stations, face_count)
+        print(f"Packing MoGe faces -> {moge_dir}")
+        pack_moge_station_faces(moge_dir, map_dir, split_dir, stations, face_count)
+
+    moge_depths = {path.stem: depth for path, (_rgb, depth) in loaded_faces.items()}
+    print(f"Scaling MoGe face depths to MapAnything -> {moge_dir}")
+    scale_moge_faces_to_mapanything(
+        moge_dir,
+        map_dir,
+        scene_dir,
+        stations,
+        face_count,
+        moge_depths=moge_depths,
         device=device,
-        ignore_calibration_inputs=ignore_calibration_inputs,
-        ignore_depth_inputs=ignore_depth_inputs,
-        ignore_pose_inputs=ignore_pose_inputs,
-        ignore_depth_scale_inputs=ignore_depth_scale_inputs,
-        ignore_pose_scale_inputs=ignore_pose_scale_inputs,
-        correct_pose=False,
-        loaded_faces=loaded_faces,
     )
-    arrange_station_outputs(scene_dir)
+    poses_path = scene_dir / "poses.json"
+    shutil.copyfile(scene_dir / "cameras.json", poses_path)
+    print(f"Saved poses -> {poses_path}")
 
 
 def main() -> None:
