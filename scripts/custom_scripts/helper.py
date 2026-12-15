@@ -165,11 +165,14 @@ def numpy_voxel_indices(points: np.ndarray, voxel_size: float) -> np.ndarray:
     return unique_indices
 
 
-def torch_voxel_indices(points: np.ndarray, voxel_size: float, device):
+def torch_voxel_indices(points, voxel_size: float, device):
     """Same kept points as numpy_voxel_indices. None when the voxel key does not fit."""
     import torch
 
-    pts = torch.as_tensor(np.ascontiguousarray(points), device=device)
+    if isinstance(points, torch.Tensor):
+        pts = points.to(device=device, dtype=torch.float32).contiguous()
+    else:
+        pts = torch.as_tensor(np.ascontiguousarray(points), device=device)
     coords32 = torch.floor(pts / voxel_size).to(torch.int32)
     coords64 = coords32.to(torch.int64)
     shifted = coords64 - coords64.amin(dim=0)
@@ -199,8 +202,8 @@ def torch_voxel_indices(points: np.ndarray, voxel_size: float, device):
 
 def export_point_cloud(
     output_path: str,
-    points: np.ndarray,
-    colors: np.ndarray,
+    points,
+    colors,
     voxel_size: Optional[float] = 0.01,
     camera_markers: Optional[Tuple[np.ndarray, np.ndarray]] = None,
     dense: bool = False,
@@ -213,12 +216,15 @@ def export_point_cloud(
     out_dir = Path(output_path).parent
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    is_tensor = hasattr(points, "detach")
+    num_points = int(points.shape[0])
+
     if dense:
         voxel_size = None
         if verbose:
-            print(f"Full dense mode: preserving all {len(points):,} points without downsampling.")
+            print(f"Full dense mode: preserving all {num_points:,} points without downsampling.")
 
-    if voxel_size is not None and voxel_size > 0 and len(points) > 0:
+    if voxel_size is not None and voxel_size > 0 and num_points > 0:
         if verbose:
             print(f"Applying voxel downsampling (voxel_size = {voxel_size:.4f} m)...")
         gpu_indices = None
@@ -226,17 +232,26 @@ def export_point_cloud(
             import torch
 
             if torch.cuda.is_available():
-                gpu_indices = torch_voxel_indices(points, voxel_size, "cuda")
+                target_device = points.device if (is_tensor and points.device.type == "cuda") else "cuda"
+                gpu_indices = torch_voxel_indices(points, voxel_size, target_device)
                 if gpu_indices is not None:
                     torch.cuda.synchronize()
         except Exception:
             gpu_indices = None
         if gpu_indices is not None:
-            points = points[gpu_indices]
-            colors = colors[gpu_indices]
+            if is_tensor:
+                idx_t = torch.as_tensor(gpu_indices, device=points.device, dtype=torch.long)
+                points = points[idx_t].detach().cpu().numpy()
+                colors = colors[idx_t].detach().cpu().numpy()
+            else:
+                points = points[gpu_indices]
+                colors = colors[gpu_indices]
             if verbose:
                 print(f"GPU voxel grid reduced point count to {len(points):,} points.")
         else:
+            if is_tensor:
+                points = points.detach().cpu().numpy()
+                colors = colors.detach().cpu().numpy()
             try:
                 import open3d as o3d
 
@@ -254,6 +269,9 @@ def export_point_cloud(
                 colors = colors[unique_indices]
                 if verbose:
                     print(f"NumPy voxel grid reduced point count to {len(points):,} points.")
+    elif is_tensor:
+        points = points.detach().cpu().numpy()
+        colors = colors.detach().cpu().numpy()
 
     if camera_markers is not None:
         m_pts, m_colors = camera_markers

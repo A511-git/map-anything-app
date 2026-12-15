@@ -36,7 +36,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -196,6 +198,7 @@ def discover_views(input_dir: Path) -> List[Dict[str, Any]]:
         return _views_from_images(images, input_dir)
 
     scene_ids_longest_first = sorted(pose_jsons, key=len, reverse=True)
+    pose_cache: Dict[Path, List[dict]] = {}
     views: List[Dict[str, Any]] = []
     for image_path in images:
         scene_id = None
@@ -216,7 +219,7 @@ def discover_views(input_dir: Path) -> List[Dict[str, Any]]:
             )
             continue
 
-        frame = _load_frame(pose_jsons[scene_id], frame_index)
+        frame = _load_frame(pose_jsons[scene_id], frame_index, cache=pose_cache)
         intrinsics = frame.get("intrinsicsImage")
         intrinsics_matrix = None
         if isinstance(intrinsics, dict) and all(
@@ -245,12 +248,20 @@ def discover_views(input_dir: Path) -> List[Dict[str, Any]]:
     return views
 
 
-def _load_frame(pose_json: Path, frame_index: int) -> dict:
-    with pose_json.open("r", encoding="utf-8") as handle:
-        payload = json.load(handle)
-    frames = payload.get("frames")
-    if not isinstance(frames, list) or not frames:
-        raise ValueError(f"Pose JSON has no frames: {pose_json}")
+def _load_frame(
+    pose_json: Path,
+    frame_index: int,
+    cache: Optional[Dict[Path, List[dict]]] = None,
+) -> dict:
+    frames = cache.get(pose_json) if cache is not None else None
+    if frames is None:
+        with pose_json.open("r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        frames = payload.get("frames")
+        if not isinstance(frames, list) or not frames:
+            raise ValueError(f"Pose JSON has no frames: {pose_json}")
+        if cache is not None:
+            cache[pose_json] = frames
 
     basename = f"{frame_index}.jpg"
     for frame in frames:
@@ -532,6 +543,7 @@ def run_calibration(
     ignore_pose_scale_inputs: bool = False,
     correct_pose: bool = False,
     loaded_faces: Optional[Dict[Path, Tuple[np.ndarray, np.ndarray]]] = None,
+    ma_depths_out: Optional[Dict[str, np.ndarray]] = None,
     clock=None,
 ) -> None:
     from helper import StepClock
@@ -615,9 +627,15 @@ def run_calibration(
     device_requested = device
     if device is None:
         device = get_device()
+    if str(device).startswith("cuda") and torch.cuda.is_available():
+        torch.backends.cudnn.benchmark = True
+        if hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision("high")
     print(f"Using device: {device}")
     print(f"Loading MapAnything from {checkpoint_path}")
-    model = MapAnything.from_pretrained(checkpoint_path, local_files_only=True).to(device)
+    model = MapAnything.from_pretrained(
+        checkpoint_path, local_files_only=True, map_location=str(device)
+    ).to(device)
     model.eval()
     if torch.cuda.is_available():
         torch.cuda.synchronize()
@@ -725,8 +743,9 @@ def run_calibration(
             f"xyz=({center[0]:.3f}, {center[1]:.3f}, {center[2]:.3f})"
         )
 
-    all_points: List[np.ndarray] = []
-    all_colors: List[np.ndarray] = []
+    all_points: List[torch.Tensor] = []
+    all_colors: List[torch.Tensor] = []
+    depth_save_tasks: List[Tuple[Path, np.ndarray]] = []
     camera_records: List[Dict[str, Any]] = []
 
     for view, pred, c2w_np, metric_scale in zip(
@@ -763,19 +782,19 @@ def run_calibration(
         if max_depth is not None and max_depth > 0:
             valid_mask = valid_mask & (depth_z <= max_depth)
 
-        valid_np = valid_mask.detach().cpu().numpy()
-        pts_np = pts_net.detach().cpu().numpy()[valid_np]
-        rgb_np = (img_no_norm.detach().cpu().numpy()[valid_np] * 255.0).clip(
-            0, 255
-        ).astype(np.uint8)
-        if len(pts_np) > 0:
-            all_points.append(pts_np)
-            all_colors.append(rgb_np)
+        pts_view = pts_net[valid_mask]
+        rgb_view = (img_no_norm[valid_mask] * 255.0).clamp(0, 255).to(torch.uint8)
+        num_view_pts = int(pts_view.shape[0])
+        if num_view_pts > 0:
+            all_points.append(pts_view)
+            all_colors.append(rgb_view)
 
         depth_np = _depth_for_export(depth_z, max_depth)
+        if ma_depths_out is not None:
+            ma_depths_out[view["image_path"].stem] = depth_np
         depth_name = f"{view['image_path'].stem}_depth.npy"
         depth_rel = f"depths/{depth_name}"
-        np.save(depth_dir / depth_name, depth_np)
+        depth_save_tasks.append((depth_dir / depth_name, depth_np))
 
         original_w, original_h = view["original_wh"]
         center = c2w_np[:3, 3]
@@ -820,7 +839,7 @@ def run_calibration(
         )
         print(
             f"  {view['image_path'].name}: "
-            f"{len(pts_np):,} points, "
+            f"{num_view_pts:,} points, "
             f"network K fx={network_intr['fx']:.2f} fy={network_intr['fy']:.2f} "
             f"cx={network_intr['cx']:.2f} cy={network_intr['cy']:.2f}, "
             f"image K fx={original_intr['fx']:.2f} fy={original_intr['fy']:.2f} "
@@ -828,13 +847,21 @@ def run_calibration(
             f"scale={metric_scale:.6f}"
         )
 
+    io_workers = min(len(depth_save_tasks), max(1, os.cpu_count() or 4), 8)
+    if io_workers > 1:
+        with ThreadPoolExecutor(max_workers=io_workers) as pool:
+            list(pool.map(lambda item: np.save(item[0], item[1]), depth_save_tasks))
+    else:
+        for path, arr in depth_save_tasks:
+            np.save(path, arr)
+
     if not all_points:
         raise RuntimeError("No valid 3D points produced for the input images.")
 
-    points = np.concatenate(all_points, axis=0)
-    colors = np.concatenate(all_colors, axis=0)
+    points = torch.cat(all_points, dim=0)
+    colors = torch.cat(all_colors, dim=0)
     clock.lap("export points")
-    print(f"\n[Complete] Total raw 3D points: {len(points):,}")
+    print(f"\n[Complete] Total raw 3D points: {int(points.shape[0]):,}")
 
     ply_path = output_dir / "pointcloud.ply"
     export_point_cloud(
