@@ -73,6 +73,7 @@ from calibrate_equirect_pano import (
 )
 from calibrate_n_perspective_images import run_calibration
 from helper import (
+    StepClock,
     extract_heading,
     index_records,
     load_metadata,
@@ -409,8 +410,10 @@ def split_and_calibrate(
         raise ValueError("--fov must be greater than 0 and less than 180.")
     assert_reference_geometry()
 
+    clock = StepClock()
     pairs = find_pairs(input_dir)
     stations = load_stations(input_dir, pairs)
+    clock.lap("read jobdata and pair panoramas")
     scene_dir = scene_output_dir(output_dir, input_dir)
     scene_dir.mkdir(parents=True, exist_ok=True)
     map_dir = scene_dir / "map_intermediate"
@@ -442,6 +445,7 @@ def split_and_calibrate(
                     position=station["position"],
                     heading_deg=station["heading"],
                     device=device,
+                    clock=clock,
                 )
             )
 
@@ -463,11 +467,14 @@ def split_and_calibrate(
             ignore_pose_scale_inputs=ignore_pose_scale_inputs,
             correct_pose=False,
             loaded_faces=loaded_faces,
+            clock=clock,
         )
         print(f"Packing MapAnything faces -> {map_dir}")
         pack_map_station_faces(scene_dir, split_dir, stations, face_count)
+        clock.lap("pack map_intermediate")
         print(f"Packing MoGe faces -> {moge_dir}")
         pack_moge_station_faces(moge_dir, map_dir, split_dir, stations, face_count)
+        clock.lap("pack moge_intermediate")
 
     moge_depths = {path.stem: depth for path, (_rgb, depth) in loaded_faces.items()}
     print(f"Scaling MoGe face depths to MapAnything -> {moge_dir}")
@@ -480,9 +487,11 @@ def split_and_calibrate(
         moge_depths=moge_depths,
         device=device,
     )
+    clock.lap("scale moge faces")
     poses_path = scene_dir / "poses.json"
     shutil.copyfile(scene_dir / "cameras.json", poses_path)
     print(f"Saved poses -> {poses_path}")
+    clock.lap("save poses")
 
 
 def main() -> None:

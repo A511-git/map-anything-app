@@ -43,6 +43,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -57,7 +58,7 @@ import numpy as np
 from PIL import Image
 
 from calibrate_n_perspective_images import run_calibration
-from helper import front_rotation
+from helper import StepClock, front_rotation
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 POSE_JSON_SUFFIX = "_poses_world_opencv_rdf.json"
@@ -416,6 +417,7 @@ def write_faces(
     position: Optional[np.ndarray] = None,
     heading_deg: float = 0.0,
     device: Optional[str] = None,
+    clock: Optional[StepClock] = None,
 ) -> Dict[Path, Tuple[np.ndarray, np.ndarray]]:
     """Cut one panorama. position and heading_deg place it in the shared world.
 
@@ -426,6 +428,9 @@ def write_faces(
     """
     import torch
 
+    if clock is None:
+        clock = StepClock()
+    started = time.perf_counter()
     with Image.open(image_path) as image:
         equirect = np.asarray(image.convert("RGB"))
     if equirect.ndim != 3 or equirect.shape[2] != 3:
@@ -436,6 +441,7 @@ def write_faces(
     depth = prepare_depth(np.load(depth_path), depth_path)
     depth_height, depth_width = depth.shape
     require_equirect(depth_width, depth_height, depth_path.name)
+    load_s = time.perf_counter() - started
 
     if position is None:
         position = np.zeros(3, dtype=np.float64)
@@ -452,6 +458,7 @@ def write_faces(
         f"  position [{position[0]:.3f}, {position[1]:.3f}, {position[2]:.3f}]  "
         f"heading {heading_deg:.2f}"
     )
+    ray_started = time.perf_counter()
     prepared: List[Dict[str, Any]] = []
     for index, (yaw_deg, pitch_deg, name) in enumerate(face_directions(num_faces)):
         camera_rays, front_rays, local = face_rays(face_size, fov_deg, yaw_deg, pitch_deg)
@@ -479,8 +486,10 @@ def write_faces(
                 "rho": rho,
             }
         )
+    rays_s = time.perf_counter() - ray_started
 
     torch_device = sampling_device(device)
+    sample_started = time.perf_counter()
     equirect_t = torch.from_numpy(np.ascontiguousarray(equirect)).to(torch_device)
     depth_t = torch.from_numpy(np.ascontiguousarray(depth)).to(torch_device)
     color_x = torch.from_numpy(np.stack([item["color_x"] for item in prepared])).to(torch_device)
@@ -497,11 +506,19 @@ def write_faces(
     depth_z = torch.where(depth_z > 0.0, depth_z, torch.zeros_like(depth_z)).to(torch.float32)
     face_rgb_np = np.array(face_rgb.detach().cpu().numpy(), copy=True)
     depth_np = np.array(depth_z.detach().cpu().numpy(), dtype=np.float32, copy=True)
+    if torch_device.type == "cuda":
+        torch.cuda.synchronize()
+    sample_s = time.perf_counter() - sample_started
     del equirect_t, depth_t, color_x, color_y, depth_x, depth_y, rho
     del face_rgb, radial, depth_z
+    cache_started = time.perf_counter()
     release_cuda_cache(torch_device)
+    if torch_device.type == "cuda":
+        torch.cuda.synchronize()
+    cache_s = time.perf_counter() - cache_started
 
     loaded: Dict[Path, Tuple[np.ndarray, np.ndarray]] = {}
+    save_started = time.perf_counter()
     for item, rgb, face_depth in zip(prepared, face_rgb_np, depth_np):
         index = item["index"]
         face_image = station_dir / f"{stem}_{index}.jpg"
@@ -529,6 +546,11 @@ def write_faces(
         json.dump(payload, handle, indent=2)
         handle.write("\n")
     print(f"  {pose_path.name}")
+    save_s = time.perf_counter() - save_started
+    clock.lap(
+        f"split {stem}  load {load_s:.2f}s  rays {rays_s:.2f}s  "
+        f"sample {sample_s:.2f}s  save {save_s:.2f}s  cache {cache_s:.2f}s"
+    )
     return loaded
 
 
@@ -636,6 +658,7 @@ def split_and_calibrate(
         f"plus ceiling and floor, at {face_size}px, {fov_deg:.1f} deg FOV."
     )
     print(f"Intermediate: {intermediate_dir}")
+    clock = StepClock()
     loaded_faces: Dict[Path, Tuple[np.ndarray, np.ndarray]] = {}
     for image_path, depth_path in pairs:
         print(f"{image_path.name} + {depth_path.name}")
@@ -648,6 +671,7 @@ def split_and_calibrate(
                 fov_deg,
                 num_faces,
                 device=device,
+                clock=clock,
             )
         )
 
@@ -669,6 +693,7 @@ def split_and_calibrate(
         ignore_pose_scale_inputs=ignore_pose_scale_inputs,
         correct_pose=False,
         loaded_faces=loaded_faces,
+        clock=clock,
     )
     arrange_station_outputs(scene_dir)
 

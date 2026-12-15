@@ -7,10 +7,28 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 from typing import Optional, Tuple
 
 import numpy as np
+
+
+class StepClock:
+    """Print how long the latest stage took and how long the run has taken."""
+
+    def __init__(self) -> None:
+        now = time.perf_counter()
+        self.started = now
+        self._last = now
+
+    def lap(self, label: str) -> float:
+        now = time.perf_counter()
+        step = now - self._last
+        total = now - self.started
+        self._last = now
+        print(f"[+{step:7.2f}s | total {total:7.2f}s] {label}")
+        return step
 
 
 def front_rotation(heading_deg: float) -> np.ndarray:

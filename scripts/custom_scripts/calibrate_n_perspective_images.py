@@ -532,10 +532,16 @@ def run_calibration(
     ignore_pose_scale_inputs: bool = False,
     correct_pose: bool = False,
     loaded_faces: Optional[Dict[Path, Tuple[np.ndarray, np.ndarray]]] = None,
+    clock=None,
 ) -> None:
+    from helper import StepClock
+
+    if clock is None:
+        clock = StepClock()
     if checkpoint_dir is None:
         checkpoint_dir = repo_root / "checkpoints"
     checkpoint_path = resolve_checkpoint(checkpoint_dir, model_name)
+    clock.lap("checkpoint")
 
     import torch
     from mapanything.models import MapAnything
@@ -604,6 +610,7 @@ def run_calibration(
             f"  {view['image_path'].name}  scene={scene}  "
             f"frame={frame}  {k_note}  {pose_note}  {depth_note}"
         )
+    clock.lap("list views")
 
     device_requested = device
     if device is None:
@@ -612,6 +619,9 @@ def run_calibration(
     print(f"Loading MapAnything from {checkpoint_path}")
     model = MapAnything.from_pretrained(checkpoint_path, local_files_only=True).to(device)
     model.eval()
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    clock.lap("load model")
 
     loaded_images: List[np.ndarray] = []
     image_sizes: List[Tuple[int, int]] = []
@@ -669,6 +679,7 @@ def run_calibration(
         dino_note = "all views at once"
     else:
         dino_note = str(dino_batch)
+    clock.lap("preprocess")
     print(f"Running MapAnything inference... (dino_batch={dino_note})")
     with torch.inference_mode():
         outputs = model.infer(
@@ -686,6 +697,9 @@ def run_calibration(
             ignore_depth_scale_inputs=ignore_depth_scale_inputs,
             ignore_pose_scale_inputs=ignore_pose_scale_inputs,
         )
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    clock.lap("inference")
 
     output_dir.mkdir(parents=True, exist_ok=True)
     depth_dir = output_dir / "depths"
@@ -819,6 +833,7 @@ def run_calibration(
 
     points = np.concatenate(all_points, axis=0)
     colors = np.concatenate(all_colors, axis=0)
+    clock.lap("export points")
     print(f"\n[Complete] Total raw 3D points: {len(points):,}")
 
     ply_path = output_dir / "pointcloud.ply"
@@ -830,6 +845,7 @@ def run_calibration(
         dense=dense,
         verbose=True,
     )
+    clock.lap("point cloud")
 
     used = ["images"]
     if not ignore_calibration_inputs:
@@ -953,6 +969,7 @@ def run_calibration(
         json.dump(run_record, handle, indent=2)
         handle.write("\n")
     print(f"Saved run -> {run_path}")
+    clock.lap("save cameras and run")
 
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
