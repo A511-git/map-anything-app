@@ -636,7 +636,6 @@ def run_calibration(
     if device is None:
         device = get_device()
     if str(device).startswith("cuda") and torch.cuda.is_available():
-        torch.backends.cudnn.benchmark = True
         if hasattr(torch, "set_float32_matmul_precision"):
             torch.set_float32_matmul_precision("high")
     print(f"Using device: {device}")
