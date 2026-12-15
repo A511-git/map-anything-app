@@ -12,7 +12,14 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts" / "custom_scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-from calibrate_equirect_pano import bilinear_depth, bilinear_rgb, bilinear_torch
+from PIL import Image
+
+from calibrate_equirect_pano import (
+    bilinear_depth,
+    bilinear_rgb,
+    bilinear_torch,
+    write_faces,
+)
 
 
 def _maps(width: int, height: int, shape: tuple) -> tuple:
@@ -22,6 +29,31 @@ def _maps(width: int, height: int, shape: tuple) -> tuple:
     map_x.flat[0] = width - 0.25
     map_y.flat[0] = height - 0.25
     return map_x, map_y
+
+
+def test_write_faces_releases_the_cuda_cache(tmp_path, monkeypatch):
+    image_path = tmp_path / "station.jpg"
+    depth_path = tmp_path / "station.npy"
+    Image.fromarray(np.zeros((4, 8, 3), dtype=np.uint8), mode="RGB").save(image_path)
+    np.save(depth_path, np.ones((4, 8), dtype=np.float32))
+    released = []
+    monkeypatch.setattr(
+        "calibrate_equirect_pano.release_cuda_cache",
+        lambda device: released.append(device.type),
+    )
+
+    loaded = write_faces(
+        image_path,
+        depth_path,
+        tmp_path / "out",
+        face_size=4,
+        fov_deg=90.0,
+        num_faces=2,
+        device="cpu",
+    )
+
+    assert released == ["cpu"]
+    assert len(loaded) == 4
 
 
 def test_torch_sample_matches_numpy_on_cpu():

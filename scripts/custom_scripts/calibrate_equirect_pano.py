@@ -319,6 +319,18 @@ def sampling_device(device: Optional[str]):
     return torch.device(device)
 
 
+def release_cuda_cache(device) -> None:
+    """Return unused face-sampling blocks to the driver. Live tensors must already be dropped."""
+    import gc
+
+    import torch
+
+    if getattr(device, "type", None) != "cuda":
+        return
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
 def bilinear_torch(source, map_x, map_y, *, round_to_uint8: bool):
     """Wrap-x, clamp-y bilinear sample. map_x and map_y may be a stack of faces.
 
@@ -483,8 +495,11 @@ def write_faces(
     depth_z = radial / rho
     depth_z = torch.nan_to_num(depth_z, nan=0.0, posinf=0.0, neginf=0.0)
     depth_z = torch.where(depth_z > 0.0, depth_z, torch.zeros_like(depth_z)).to(torch.float32)
-    face_rgb_np = face_rgb.detach().cpu().numpy()
-    depth_np = depth_z.detach().cpu().numpy()
+    face_rgb_np = np.array(face_rgb.detach().cpu().numpy(), copy=True)
+    depth_np = np.array(depth_z.detach().cpu().numpy(), dtype=np.float32, copy=True)
+    del equirect_t, depth_t, color_x, color_y, depth_x, depth_y, rho
+    del face_rgb, radial, depth_z
+    release_cuda_cache(torch_device)
 
     loaded: Dict[Path, Tuple[np.ndarray, np.ndarray]] = {}
     for item, rgb, face_depth in zip(prepared, face_rgb_np, depth_np):
