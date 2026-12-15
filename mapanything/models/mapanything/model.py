@@ -136,6 +136,45 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
     "Modular MapAnything model class that supports input of images & optional geometric modalities (multiple reconstruction tasks)."
 
     @classmethod
+    def _fast_from_local_safetensors(cls, **kwargs):
+        """Instantiate on meta device and load safetensors directly to target device."""
+        from pathlib import Path
+        from safetensors.torch import load_file
+
+        model_id = kwargs.get("model_id")
+        if not model_id:
+            return None
+        weights_path = Path(str(model_id)) / "model.safetensors"
+        if not weights_path.is_file() or weights_path.stat().st_size <= 0:
+            return None
+
+        hub_keys = {
+            "model_id",
+            "revision",
+            "cache_dir",
+            "force_download",
+            "proxies",
+            "resume_download",
+            "local_files_only",
+            "token",
+            "map_location",
+            "strict",
+            "subfolder",
+        }
+        model_kwargs = {k: v for k, v in kwargs.items() if k not in hub_keys}
+        map_location = str(kwargs.get("map_location", "cpu"))
+        strict = bool(kwargs.get("strict", False))
+
+        with torch.device("meta"):
+            model = cls(**model_kwargs)
+        state_dict = load_file(str(weights_path), device=map_location)
+        model.load_state_dict(state_dict, strict=strict, assign=True)
+        for tensor in (*model.parameters(), *model.buffers()):
+            if tensor.device.type == "meta":
+                return None
+        return model
+
+    @classmethod
     def _from_pretrained(cls, **kwargs):
         """Load a full checkpoint without first fetching redundant encoder weights."""
         encoder_config = kwargs.get("encoder_config")
@@ -148,6 +187,13 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
             kwargs["encoder_config"] = encoder_config
 
         def load_fn():
+            if kwargs.get("local_files_only"):
+                try:
+                    fast_model = cls._fast_from_local_safetensors(**kwargs)
+                    if fast_model is not None:
+                        return fast_model
+                except Exception:
+                    pass
             return super(MapAnything, cls)._from_pretrained(**kwargs)
 
         if not local_dinov2:
