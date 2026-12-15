@@ -590,7 +590,12 @@ def run_calibration(
                 + ". Pass --ignore_pose_inputs to run without poses."
             )
     if not ignore_depth_inputs:
-        missing = _missing_names(views, "depth_path")
+        missing = [
+            view["image_path"].name
+            for view in views
+            if view["depth_path"] is None
+            and (loaded_faces is None or view["image_path"] not in loaded_faces)
+        ]
         if missing:
             raise FileNotFoundError(
                 "Depth .npy missing for "
@@ -617,7 +622,10 @@ def run_calibration(
         scene = view["scene_id"] if view["scene_id"] is not None else "-"
         frame = view["frame_index"] if view["frame_index"] is not None else "-"
         pose_note = "pose=yes" if view["c2w"] is not None else "pose=missing"
-        depth_note = "depth=yes" if view["depth_path"] is not None else "depth=missing"
+        has_depth = view["depth_path"] is not None or (
+            loaded_faces is not None and view["image_path"] in loaded_faces
+        )
+        depth_note = "depth=yes" if has_depth else "depth=missing"
         print(
             f"  {view['image_path'].name}  scene={scene}  "
             f"frame={frame}  {k_note}  {pose_note}  {depth_note}"
