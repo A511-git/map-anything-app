@@ -148,19 +148,23 @@ def split_and_calibrate(
         f"at {face_size}px, {fov_deg:.1f} deg FOV."
     )
     print(f"Intermediate: {intermediate_dir}")
+    loaded_faces: Dict[Path, Tuple[np.ndarray, np.ndarray]] = {}
     for station in stations:
         chain = station["scan_index"]
         chain_label = str(chain) if chain < 999999 else "none"
         print(f"{station['image_path'].name} + {station['depth_path'].name}  scan {chain_label}")
-        write_faces(
-            station["image_path"],
-            station["depth_path"],
-            intermediate_dir,
-            face_size,
-            fov_deg,
-            num_faces,
-            position=station["position"],
-            heading_deg=station["heading"],
+        loaded_faces.update(
+            write_faces(
+                station["image_path"],
+                station["depth_path"],
+                intermediate_dir,
+                face_size,
+                fov_deg,
+                num_faces,
+                position=station["position"],
+                heading_deg=station["heading"],
+                device=device,
+            )
         )
 
     run_calibration(
@@ -180,6 +184,7 @@ def split_and_calibrate(
         ignore_depth_scale_inputs=ignore_depth_scale_inputs,
         ignore_pose_scale_inputs=ignore_pose_scale_inputs,
         correct_pose=False,
+        loaded_faces=loaded_faces,
     )
     arrange_station_outputs(scene_dir)
 

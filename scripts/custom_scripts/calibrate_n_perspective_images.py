@@ -531,6 +531,7 @@ def run_calibration(
     ignore_depth_scale_inputs: bool = False,
     ignore_pose_scale_inputs: bool = False,
     correct_pose: bool = False,
+    loaded_faces: Optional[Dict[Path, Tuple[np.ndarray, np.ndarray]]] = None,
 ) -> None:
     if checkpoint_dir is None:
         checkpoint_dir = repo_root / "checkpoints"
@@ -615,14 +616,23 @@ def run_calibration(
     loaded_images: List[np.ndarray] = []
     image_sizes: List[Tuple[int, int]] = []
     for view in views:
-        with Image.open(view["image_path"]) as img:
-            rgb = np.array(img.convert("RGB"), copy=True)
+        cached = loaded_faces.get(view["image_path"]) if loaded_faces else None
+        if cached is None:
+            with Image.open(view["image_path"]) as img:
+                rgb = np.array(img.convert("RGB"), copy=True)
+            depth_cached = None
+        else:
+            rgb = np.array(cached[0], copy=True)
+            depth_cached = cached[1]
         loaded_images.append(rgb)
         height, width = rgb.shape[:2]
         image_sizes.append((width, height))
         view["original_wh"] = (width, height)
         if not ignore_depth_inputs:
-            view["depth_z"] = load_depth_z(view["depth_path"], (height, width))
+            if depth_cached is None:
+                view["depth_z"] = load_depth_z(view["depth_path"], (height, width))
+            else:
+                view["depth_z"] = np.ascontiguousarray(depth_cached, dtype=np.float32)
 
     target_wh = shared_network_resolution(image_sizes)
     print(f"Preprocessing to {target_wh[0]}x{target_wh[1]} (W x H)")

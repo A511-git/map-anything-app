@@ -310,6 +310,45 @@ def bilinear_depth(depth: np.ndarray, map_x: np.ndarray, map_y: np.ndarray) -> n
     return top * (1.0 - wy) + bot * wy
 
 
+def sampling_device(device: Optional[str]):
+    """CUDA when the run asks for it or when the choice is left open and a GPU is present."""
+    import torch
+
+    if device is None:
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(device)
+
+
+def bilinear_torch(source, map_x, map_y, *, round_to_uint8: bool):
+    """Wrap-x, clamp-y bilinear sample. map_x and map_y may be a stack of faces.
+
+    Color uses float32 weights and rounds to uint8. Depth stays float64.
+    """
+    import torch
+
+    height, width = source.shape[:2]
+    x0f = torch.floor(map_x)
+    y0f = torch.floor(map_y)
+    if round_to_uint8:
+        wx = (map_x - x0f).to(torch.float32).unsqueeze(-1)
+        wy = (map_y - y0f).to(torch.float32).unsqueeze(-1)
+        values = source.to(torch.float32)
+    else:
+        wx = (map_x - x0f).to(torch.float64)
+        wy = (map_y - y0f).to(torch.float64)
+        values = source.to(torch.float64)
+    x0 = torch.remainder(x0f.to(torch.int64), width)
+    x1 = torch.remainder(x0 + 1, width)
+    y0 = y0f.to(torch.int64).clamp(0, height - 1)
+    y1 = (y0 + 1).clamp(0, height - 1)
+    top = values[y0, x0] * (1.0 - wx) + values[y0, x1] * wx
+    bot = values[y1, x0] * (1.0 - wx) + values[y1, x1] * wx
+    sampled = top * (1.0 - wy) + bot * wy
+    if round_to_uint8:
+        return torch.clamp(torch.round(sampled), 0, 255).to(torch.uint8)
+    return sampled
+
+
 def prepare_depth(array: np.ndarray, path: Path) -> np.ndarray:
     depth = np.asarray(array)
     if depth.ndim == 3 and depth.shape[-1] == 1:
@@ -364,12 +403,17 @@ def write_faces(
     num_faces: int,
     position: Optional[np.ndarray] = None,
     heading_deg: float = 0.0,
-) -> None:
+    device: Optional[str] = None,
+) -> Dict[Path, Tuple[np.ndarray, np.ndarray]]:
     """Cut one panorama. position and heading_deg place it in the shared world.
 
     Heading 0 and a zero position keep the panorama at the origin, looking
     along world -Z. The face image and its depth stay in the local face frame.
+    Sampling runs on CUDA when that device is selected. The returned map is
+    each saved face image path to its RGB array and Z-depth array.
     """
+    import torch
+
     with Image.open(image_path) as image:
         equirect = np.asarray(image.convert("RGB"))
     if equirect.ndim != 3 or equirect.shape[2] != 3:
@@ -396,38 +440,73 @@ def write_faces(
         f"  position [{position[0]:.3f}, {position[1]:.3f}, {position[2]:.3f}]  "
         f"heading {heading_deg:.2f}"
     )
+    prepared: List[Dict[str, Any]] = []
     for index, (yaw_deg, pitch_deg, name) in enumerate(face_directions(num_faces)):
         camera_rays, front_rays, local = face_rays(face_size, fov_deg, yaw_deg, pitch_deg)
         rotation = station_rotation @ local
         assert_rotation(rotation, f"{stem} face {index}")
         longitude, latitude_up = lon_lat(front_rays)
-
         color_x, color_y = equirect_maps(longitude, latitude_up, image_width, image_height)
-        face_rgb = bilinear_rgb(equirect, color_x, color_y)
-        face_image = station_dir / f"{stem}_{index}.jpg"
-        Image.fromarray(face_rgb, mode="RGB").save(face_image, quality=95)
-
         depth_x, depth_y = equirect_maps(longitude, latitude_up, depth_width, depth_height)
-        radial = bilinear_depth(depth, depth_x, depth_y)
         rho = np.sqrt(
             camera_rays[..., 0] * camera_rays[..., 0]
             + camera_rays[..., 1] * camera_rays[..., 1]
             + 1.0
         )
-        depth_z = radial / rho
-        depth_z = np.nan_to_num(depth_z, nan=0.0, posinf=0.0, neginf=0.0)
-        depth_z = np.where(depth_z > 0.0, depth_z, 0.0).astype(np.float32)
-        np.save(station_dir / f"{stem}_{index}.npy", depth_z)
+        prepared.append(
+            {
+                "index": index,
+                "name": name,
+                "yaw_deg": yaw_deg,
+                "pitch_deg": pitch_deg,
+                "rotation": rotation,
+                "color_x": color_x,
+                "color_y": color_y,
+                "depth_x": depth_x,
+                "depth_y": depth_y,
+                "rho": rho,
+            }
+        )
 
+    torch_device = sampling_device(device)
+    equirect_t = torch.from_numpy(np.ascontiguousarray(equirect)).to(torch_device)
+    depth_t = torch.from_numpy(np.ascontiguousarray(depth)).to(torch_device)
+    color_x = torch.from_numpy(np.stack([item["color_x"] for item in prepared])).to(torch_device)
+    color_y = torch.from_numpy(np.stack([item["color_y"] for item in prepared])).to(torch_device)
+    depth_x = torch.from_numpy(np.stack([item["depth_x"] for item in prepared])).to(torch_device)
+    depth_y = torch.from_numpy(np.stack([item["depth_y"] for item in prepared])).to(torch_device)
+    rho = torch.from_numpy(np.stack([item["rho"] for item in prepared])).to(
+        device=torch_device, dtype=torch.float64
+    )
+    face_rgb = bilinear_torch(equirect_t, color_x, color_y, round_to_uint8=True)
+    radial = bilinear_torch(depth_t, depth_x, depth_y, round_to_uint8=False)
+    depth_z = radial / rho
+    depth_z = torch.nan_to_num(depth_z, nan=0.0, posinf=0.0, neginf=0.0)
+    depth_z = torch.where(depth_z > 0.0, depth_z, torch.zeros_like(depth_z)).to(torch.float32)
+    face_rgb_np = face_rgb.detach().cpu().numpy()
+    depth_np = depth_z.detach().cpu().numpy()
+
+    loaded: Dict[Path, Tuple[np.ndarray, np.ndarray]] = {}
+    for item, rgb, face_depth in zip(prepared, face_rgb_np, depth_np):
+        index = item["index"]
+        face_image = station_dir / f"{stem}_{index}.jpg"
+        rgb = np.ascontiguousarray(rgb)
+        face_depth = np.ascontiguousarray(face_depth, dtype=np.float32)
+        Image.fromarray(rgb, mode="RGB").save(face_image, quality=95)
+        np.save(station_dir / f"{stem}_{index}.npy", face_depth)
+        loaded[face_image] = (rgb, face_depth)
         frames.append(
             {
                 "index": index,
                 "image": f"{index}.jpg",
                 "intrinsicsImage": intrinsics,
-                "cameraToWorld": column_major(rotation, position),
+                "cameraToWorld": column_major(item["rotation"], position),
             }
         )
-        print(f"  {face_image.name}  {name}  yaw={yaw_deg:.1f}  pitch={pitch_deg:.1f}")
+        print(
+            f"  {face_image.name}  {item['name']}  "
+            f"yaw={item['yaw_deg']:.1f}  pitch={item['pitch_deg']:.1f}"
+        )
 
     pose_path = station_dir / f"{stem}{POSE_JSON_SUFFIX}"
     payload = {"frames": frames}
@@ -435,6 +514,7 @@ def write_faces(
         json.dump(payload, handle, indent=2)
         handle.write("\n")
     print(f"  {pose_path.name}")
+    return loaded
 
 
 def arrange_station_outputs(scene_dir: Path) -> None:
@@ -541,15 +621,19 @@ def split_and_calibrate(
         f"plus ceiling and floor, at {face_size}px, {fov_deg:.1f} deg FOV."
     )
     print(f"Intermediate: {intermediate_dir}")
+    loaded_faces: Dict[Path, Tuple[np.ndarray, np.ndarray]] = {}
     for image_path, depth_path in pairs:
         print(f"{image_path.name} + {depth_path.name}")
-        write_faces(
-            image_path,
-            depth_path,
-            intermediate_dir,
-            face_size,
-            fov_deg,
-            num_faces,
+        loaded_faces.update(
+            write_faces(
+                image_path,
+                depth_path,
+                intermediate_dir,
+                face_size,
+                fov_deg,
+                num_faces,
+                device=device,
+            )
         )
 
     run_calibration(
@@ -569,6 +653,7 @@ def split_and_calibrate(
         ignore_depth_scale_inputs=ignore_depth_scale_inputs,
         ignore_pose_scale_inputs=ignore_pose_scale_inputs,
         correct_pose=False,
+        loaded_faces=loaded_faces,
     )
     arrange_station_outputs(scene_dir)
 
