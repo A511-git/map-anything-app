@@ -41,7 +41,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -439,34 +441,71 @@ def release_cuda_cache(device) -> None:
     torch.cuda.empty_cache()
 
 
-def bilinear_torch(source, map_x, map_y, *, round_to_uint8: bool):
-    """Wrap-x, clamp-y bilinear sample. map_x and map_y may be a stack of faces.
+def _grid_sample_equirect(sources, map_x, map_y, *, round_to_uint8: bool):
+    """Fused float32 bilinear sampling with wrap-x and clamp-y via F.grid_sample.
 
-    Color uses float32 weights and rounds to uint8. Depth stays float64.
+    sources: (batch, height, width) or (batch, height, width, channels).
+    map_x, map_y: (..., out_h, out_w) in pixel coordinates.
     """
     import torch
+    import torch.nn.functional as F
 
-    height, width = source.shape[:2]
-    x0f = torch.floor(map_x)
-    y0f = torch.floor(map_y)
-    if round_to_uint8:
-        wx = (map_x - x0f).to(torch.float32).unsqueeze(-1)
-        wy = (map_y - y0f).to(torch.float32).unsqueeze(-1)
-        values = source.to(torch.float32)
+    batch, height, width = sources.shape[:3]
+    has_channels = sources.ndim == 4
+    if has_channels:
+        src = sources.permute(0, 3, 1, 2).to(torch.float32)
     else:
-        wx = (map_x - x0f).to(torch.float64)
-        wy = (map_y - y0f).to(torch.float64)
-        values = source.to(torch.float64)
-    x0 = torch.remainder(x0f.to(torch.int64), width)
-    x1 = torch.remainder(x0 + 1, width)
-    y0 = y0f.to(torch.int64).clamp(0, height - 1)
-    y1 = (y0 + 1).clamp(0, height - 1)
-    top = values[y0, x0] * (1.0 - wx) + values[y0, x1] * wx
-    bot = values[y1, x0] * (1.0 - wx) + values[y1, x1] * wx
-    sampled = top * (1.0 - wy) + bot * wy
+        src = sources.unsqueeze(1).to(torch.float32)
+
+    # Wrap column 0 onto the right edge so align_corners=True interpolates [W-1, W) -> [W-1, 0].
+    src_wrapped = torch.cat([src, src[..., :1]], dim=-1)
+
+    x_norm = (2.0 * torch.remainder(map_x.to(torch.float32), float(width)) / float(width)) - 1.0
+    if height > 1:
+        y_clamped = map_y.to(torch.float32).clamp(0.0, float(height - 1))
+        y_norm = (2.0 * y_clamped / float(height - 1)) - 1.0
+    else:
+        y_norm = torch.zeros_like(x_norm)
+
+    grid = torch.stack([x_norm, y_norm], dim=-1)
+    leading_shape = grid.shape[:-3]
+    out_h, out_w = grid.shape[-3:-1]
+    if leading_shape:
+        flat_faces = int(np.prod(leading_shape))
+        grid_2d = grid.reshape(1, flat_faces * out_h, out_w, 2).expand(batch, -1, -1, -1)
+    else:
+        flat_faces = 1
+        grid_2d = grid.unsqueeze(0).expand(batch, -1, -1, -1)
+
+    sampled = F.grid_sample(
+        src_wrapped,
+        grid_2d,
+        mode="bilinear",
+        padding_mode="border",
+        align_corners=True,
+    )
+    if leading_shape:
+        sampled = sampled.reshape(batch, src.shape[1], *leading_shape, out_h, out_w)
+        if has_channels:
+            sampled = sampled.permute(0, *range(2, 2 + len(leading_shape)), -2, -1, 1)
+        else:
+            sampled = sampled.squeeze(1)
+    else:
+        if has_channels:
+            sampled = sampled.permute(0, 2, 3, 1)
+        else:
+            sampled = sampled.squeeze(1)
+
     if round_to_uint8:
         return torch.clamp(torch.round(sampled), 0, 255).to(torch.uint8)
     return sampled
+
+
+def bilinear_torch(source, map_x, map_y, *, round_to_uint8: bool):
+    """Wrap-x, clamp-y bilinear sample. map_x and map_y may be a stack of faces."""
+    return _grid_sample_equirect(
+        source.unsqueeze(0), map_x, map_y, round_to_uint8=round_to_uint8
+    ).squeeze(0)
 
 
 def bilinear_torch_batch(sources, map_x, map_y, *, round_to_uint8: bool):
@@ -475,36 +514,7 @@ def bilinear_torch_batch(sources, map_x, map_y, *, round_to_uint8: bool):
     sources is (batch, height, width) or (batch, height, width, channels).
     map_x and map_y are shared by every image in the stack.
     """
-    import torch
-
-    batch, height, width = sources.shape[:3]
-    x0f = torch.floor(map_x)
-    y0f = torch.floor(map_y)
-    if round_to_uint8:
-        wx = (map_x - x0f).to(torch.float32)
-        wy = (map_y - y0f).to(torch.float32)
-        values = sources.to(torch.float32)
-    else:
-        wx = (map_x - x0f).to(torch.float64)
-        wy = (map_y - y0f).to(torch.float64)
-        values = sources.to(torch.float64)
-    if values.ndim == 4:
-        wx = wx.unsqueeze(0).unsqueeze(-1)
-        wy = wy.unsqueeze(0).unsqueeze(-1)
-    else:
-        wx = wx.unsqueeze(0)
-        wy = wy.unsqueeze(0)
-    x0 = torch.remainder(x0f.to(torch.int64), width).unsqueeze(0)
-    x1 = torch.remainder(x0 + 1, width)
-    y0 = y0f.to(torch.int64).clamp(0, height - 1).unsqueeze(0)
-    y1 = (y0 + 1).clamp(0, height - 1)
-    station = torch.arange(batch, device=values.device).view(batch, 1, 1, 1)
-    top = values[station, y0, x0] * (1.0 - wx) + values[station, y0, x1] * wx
-    bot = values[station, y1, x0] * (1.0 - wx) + values[station, y1, x1] * wx
-    sampled = top * (1.0 - wy) + bot * wy
-    if round_to_uint8:
-        return torch.clamp(torch.round(sampled), 0, 255).to(torch.uint8)
-    return sampled
+    return _grid_sample_equirect(sources, map_x, map_y, round_to_uint8=round_to_uint8)
 
 
 def prepare_depth(array: np.ndarray, path: Path) -> np.ndarray:
@@ -577,7 +587,7 @@ def write_faces(
         clock = StepClock()
     started = time.perf_counter()
     with Image.open(image_path) as image:
-        equirect = np.asarray(image.convert("RGB"))
+        equirect = np.array(image.convert("RGB"), dtype=np.uint8, copy=True)
     if equirect.ndim != 3 or equirect.shape[2] != 3:
         raise ValueError(f"{image_path.name} is not an RGB image.")
     image_height, image_width = equirect.shape[:2]
@@ -640,7 +650,7 @@ def write_faces(
     rho = maps["rho"]
     face_rgb = bilinear_torch(equirect_t, color_x, color_y, round_to_uint8=True)
     radial = bilinear_torch(depth_t, depth_x, depth_y, round_to_uint8=False)
-    depth_z = radial / rho
+    depth_z = radial / rho.to(torch.float32)
     depth_z = torch.nan_to_num(depth_z, nan=0.0, posinf=0.0, neginf=0.0)
     depth_z = torch.where(depth_z > 0.0, depth_z, torch.zeros_like(depth_z)).to(torch.float32)
     face_rgb_np = np.array(face_rgb.detach().cpu().numpy(), copy=True)
@@ -708,6 +718,7 @@ def write_face_batch(
     num_faces: int,
     device: Optional[str] = None,
     clock: Optional[StepClock] = None,
+    save_depth_npy: bool = True,
 ) -> Dict[Path, Tuple[np.ndarray, np.ndarray]]:
     """Cut up to one batch of panoramas and free the CUDA cache once at the end.
 
@@ -720,8 +731,8 @@ def write_face_batch(
     if clock is None:
         clock = StepClock()
     started = time.perf_counter()
-    prepared_stations: List[Dict[str, Any]] = []
-    for station in stations:
+
+    def _load_one(station: Dict[str, Any]) -> Dict[str, Any]:
         image_path = station["image_path"]
         depth_path = station["depth_path"]
         with Image.open(image_path) as image:
@@ -730,7 +741,7 @@ def write_face_batch(
             raise ValueError(f"{image_path.name} is not an RGB image.")
         image_height, image_width = equirect.shape[:2]
         require_equirect(image_width, image_height, image_path.name)
-        depth = np.ascontiguousarray(prepare_depth(np.load(depth_path), depth_path), dtype=np.float64)
+        depth = np.ascontiguousarray(prepare_depth(np.load(depth_path), depth_path), dtype=np.float32)
         depth_height, depth_width = depth.shape
         require_equirect(depth_width, depth_height, depth_path.name)
         position = station.get("position")
@@ -738,21 +749,26 @@ def write_face_batch(
             position = np.zeros(3, dtype=np.float64)
         else:
             position = np.asarray(position, dtype=np.float64).reshape(3)
-        prepared_stations.append(
-            {
-                "image_path": image_path,
-                "depth_path": depth_path,
-                "equirect": equirect,
-                "depth": depth,
-                "position": position,
-                "heading": float(station.get("heading") or 0.0),
-                "scan_index": station.get("scan_index"),
-                "image_width": image_width,
-                "image_height": image_height,
-                "depth_width": depth_width,
-                "depth_height": depth_height,
-            }
-        )
+        return {
+            "image_path": image_path,
+            "depth_path": depth_path,
+            "equirect": equirect,
+            "depth": depth,
+            "position": position,
+            "heading": float(station.get("heading") or 0.0),
+            "scan_index": station.get("scan_index"),
+            "image_width": image_width,
+            "image_height": image_height,
+            "depth_width": depth_width,
+            "depth_height": depth_height,
+        }
+
+    max_workers = min(len(stations), max(1, os.cpu_count() or 4), 8)
+    if max_workers > 1:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            prepared_stations = list(pool.map(_load_one, stations))
+    else:
+        prepared_stations = [_load_one(stations[0])]
     load_s = time.perf_counter() - started
 
     torch_device = sampling_device(device)
@@ -791,7 +807,7 @@ def write_face_batch(
         depth_stack = torch.from_numpy(np.stack([item["depth"] for item in items])).to(torch_device)
         face_rgb = bilinear_torch_batch(rgb, maps["color_x"], maps["color_y"], round_to_uint8=True)
         radial = bilinear_torch_batch(depth_stack, maps["depth_x"], maps["depth_y"], round_to_uint8=False)
-        depth_z = radial / maps["rho"].unsqueeze(0)
+        depth_z = radial / maps["rho"].unsqueeze(0).to(torch.float32)
         depth_z = torch.nan_to_num(depth_z, nan=0.0, posinf=0.0, neginf=0.0)
         depth_z = torch.where(depth_z > 0.0, depth_z, torch.zeros_like(depth_z)).to(torch.float32)
         rgb_np = np.array(face_rgb.detach().cpu().numpy(), copy=True)
@@ -811,6 +827,7 @@ def write_face_batch(
 
     loaded: Dict[Path, Tuple[np.ndarray, np.ndarray]] = {}
     save_started = time.perf_counter()
+    save_tasks: List[Tuple[Path, Path, np.ndarray, np.ndarray]] = []
     for item in prepared_stations:
         stem = item["image_path"].stem
         station_dir = intermediate_dir / stem
@@ -831,10 +848,10 @@ def write_face_batch(
             rotation = station_rotation @ face_rotation(yaw_deg, pitch_deg)
             assert_rotation(rotation, f"{stem} face {index}")
             face_image = station_dir / f"{stem}_{index}.jpg"
+            depth_file = station_dir / f"{stem}_{index}.npy"
             rgb = np.ascontiguousarray(item["face_rgb"][index])
             face_depth = np.ascontiguousarray(item["face_depth"][index], dtype=np.float32)
-            Image.fromarray(rgb, mode="RGB").save(face_image, quality=95)
-            np.save(station_dir / f"{stem}_{index}.npy", face_depth)
+            save_tasks.append((face_image, depth_file, rgb, face_depth))
             loaded[face_image] = (rgb, face_depth)
             frames.append(
                 {
@@ -850,6 +867,20 @@ def write_face_batch(
             json.dump({"frames": frames}, handle, indent=2)
             handle.write("\n")
         print(f"  {pose_path.name}")
+
+    def _write_one(task: Tuple[Path, Path, np.ndarray, np.ndarray]) -> None:
+        face_image, depth_file, rgb, face_depth = task
+        Image.fromarray(rgb, mode="RGB").save(face_image, quality=95)
+        if save_depth_npy:
+            np.save(depth_file, face_depth)
+
+    io_workers = min(len(save_tasks), max(1, os.cpu_count() or 4), 8)
+    if io_workers > 1:
+        with ThreadPoolExecutor(max_workers=io_workers) as pool:
+            list(pool.map(_write_one, save_tasks))
+    else:
+        for task in save_tasks:
+            _write_one(task)
     save_s = time.perf_counter() - save_started
     first = stations[0]["image_path"].stem
     last = stations[-1]["image_path"].stem

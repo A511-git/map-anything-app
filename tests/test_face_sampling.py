@@ -232,7 +232,7 @@ def test_torch_sample_matches_numpy_on_cpu():
         sampled_depth.numpy(),
         bilinear_depth(depth, map_x, map_y),
         rtol=0,
-        atol=1e-6,
+        atol=1e-5,
     )
 
 
