@@ -72,7 +72,7 @@ View 0 is face `0` of the station whose id sorts first. It is not scan-chain ind
 | `--ignore_depth_scale_inputs` | off | Do not tell the model the depth is metric. |
 | `--ignore_pose_scale_inputs` | off | Do not tell the model the poses are metric. |
 | `--apache` | off | Use `facebook/map-anything-apache` instead of `facebook/map-anything`. |
-| `--checkpoint_dir` | `<repo>/checkpoints` | Sets `HF_HUB_CACHE` to this folder and creates it if missing. Hugging Face reuses a model already there and downloads it when it is not. |
+| `--checkpoint_dir` | `<repo>/checkpoints` | Local weight folder. A checkpoint already there is loaded with no Hugging Face call. It is downloaded once when it is missing. |
 | `--device` | auto | `cuda` or `cpu`. |
 
 ```text
@@ -85,7 +85,7 @@ python scripts/custom_scripts/calibrate_n_equirect_pano.py ^
 
 ## Docker
 
-The image follows the same shape as the MoGe app: a CUDA PyTorch venv, `app.py` as the entrypoint, and Compose mounts for weights and data. The host driver must report CUDA 13.0 or newer. Put the input folder at `data/input` (`jobdata.json` plus the panorama pairs). Results are written to `data/output`. Weights go to `checkpoints` through `HF_HUB_CACHE`.
+The image follows the same shape as the MoGe app: a CUDA PyTorch venv, `app.py` as the entrypoint, and Compose mounts for weights and data. The host driver must report CUDA 13.0 or newer. Put the input folder at `data/input` (`jobdata.json` plus the panorama pairs). Results are written to `data/output`. Weights are loaded from `checkpoints` when they are already there.
 
 `app.py` turns these environment variables into flags. A flag already on the command line wins.
 
@@ -93,7 +93,7 @@ The image follows the same shape as the MoGe app: a CUDA PyTorch venv, `app.py` 
 |---|---|---|---|
 | `MAP_INPUT` | `--input` | `/data/input` | Input folder. |
 | `MAP_OUTPUT` | `--output` | `/data/output` | Output folder. |
-| `CHECKPOINT_DIR` | `--checkpoint_dir` | `/checkpoints` | Weight folder. The script sets `HF_HUB_CACHE` to it. |
+| `CHECKPOINT_DIR` | `--checkpoint_dir` | `/checkpoints` | Weight folder. An existing checkpoint is loaded locally. |
 | `MAP_DEVICE` | `--device` | `cuda` | GPU. SM75 runs fp16. SM80 and newer run bf16. |
 | `MAP_FOV` | `--fov` | `90` | Face field of view. Image, depth, and K all use it. |
 | `MAP_NUM_FACES` | `--num_faces` | `10` | Horizon faces. Ceiling and floor follow. |

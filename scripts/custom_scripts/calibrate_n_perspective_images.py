@@ -37,7 +37,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -454,6 +453,66 @@ def _depth_for_export(depth_z, max_depth: Optional[float]) -> np.ndarray:
     return depth
 
 
+def _checkpoint_ready(directory: Path) -> bool:
+    """True when a MapAnything folder has a config and a non-empty weight file."""
+    if not (directory / "config.json").is_file():
+        return False
+    weights = directory / "model.safetensors"
+    if weights.is_file() and weights.stat().st_size > 0:
+        return True
+    index = directory / "model.safetensors.index.json"
+    return index.is_file() and index.stat().st_size > 0
+
+
+def _hub_cache_dir(checkpoint_dir: Path, model_name: str) -> Path:
+    return checkpoint_dir / ("models--" + model_name.replace("/", "--"))
+
+
+def find_local_checkpoint(checkpoint_dir: Path, model_name: str) -> Optional[Path]:
+    """Return a local weight folder for this model, or None when it is absent."""
+    nested = checkpoint_dir / model_name.replace("/", "--")
+    if _checkpoint_ready(nested):
+        return nested
+
+    cache = _hub_cache_dir(checkpoint_dir, model_name)
+    snapshots = cache / "snapshots"
+    if snapshots.is_dir():
+        ref = cache / "refs" / "main"
+        if ref.is_file():
+            chosen = snapshots / ref.read_text(encoding="utf-8").strip()
+            if _checkpoint_ready(chosen):
+                return chosen
+        ready = sorted(path for path in snapshots.iterdir() if path.is_dir() and _checkpoint_ready(path))
+        if ready:
+            return ready[-1]
+
+    if _checkpoint_ready(checkpoint_dir):
+        return checkpoint_dir
+    return None
+
+
+def resolve_checkpoint(checkpoint_dir: Path, model_name: str, download=None) -> Path:
+    """Use weights already on disk. Download from Hugging Face only when they are missing."""
+    checkpoint_dir = Path(checkpoint_dir)
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    local = find_local_checkpoint(checkpoint_dir, model_name)
+    if local is not None:
+        return local
+
+    dest = checkpoint_dir / model_name.replace("/", "--")
+    if download is None:
+        from huggingface_hub import snapshot_download
+
+        download = snapshot_download
+    download(repo_id=model_name, local_dir=str(dest))
+    local = find_local_checkpoint(checkpoint_dir, model_name)
+    if local is None:
+        raise FileNotFoundError(
+            f"MapAnything checkpoint for {model_name} was not found in {checkpoint_dir} after download."
+        )
+    return local
+
+
 def run_calibration(
     input_dir: Path,
     output_dir: Path,
@@ -475,8 +534,7 @@ def run_calibration(
 ) -> None:
     if checkpoint_dir is None:
         checkpoint_dir = repo_root / "checkpoints"
-    checkpoint_dir.mkdir(parents=True, exist_ok=True)
-    os.environ["HF_HUB_CACHE"] = str(checkpoint_dir)
+    checkpoint_path = resolve_checkpoint(checkpoint_dir, model_name)
 
     import torch
     from mapanything.models import MapAnything
@@ -550,8 +608,8 @@ def run_calibration(
     if device is None:
         device = get_device()
     print(f"Using device: {device}")
-    print(f"Loading MapAnything ({model_name})")
-    model = MapAnything.from_pretrained(model_name).to(device)
+    print(f"Loading MapAnything from {checkpoint_path}")
+    model = MapAnything.from_pretrained(checkpoint_path, local_files_only=True).to(device)
     model.eval()
 
     loaded_images: List[np.ndarray] = []
