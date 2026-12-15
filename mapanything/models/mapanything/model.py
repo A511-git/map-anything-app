@@ -89,6 +89,49 @@ if hasattr(torch.backends.cuda, "matmul") and hasattr(
     torch.backends.cuda.matmul.allow_tf32 = True
 
 
+def build_local_dinov2(model_name: str):
+    """Build an empty DINOv2 from this repo. The MapAnything checkpoint fills the weights."""
+    from mapanything.models.external.dinov2.hub import backbones
+
+    builder = getattr(backbones, model_name)
+    return builder(pretrained=False)
+
+
+def dinov2_hub_load(original, repo_or_dir, model, *args, **kwargs):
+    """Use the in-repo DINOv2 builder instead of torch.hub for facebookresearch/dinov2."""
+    if repo_or_dir == "facebookresearch/dinov2":
+        try:
+            return build_local_dinov2(str(model))
+        except Exception:
+            return original(repo_or_dir, model, *args, **kwargs)
+    return original(repo_or_dir, model, *args, **kwargs)
+
+
+def load_mapanything_without_hub_dinov2(load_fn):
+    """Load MapAnything without constructing DINOv2 through torch.hub.
+
+    If the local encoder cannot take the checkpoint, load it through torch.hub.
+    """
+    original = torch.hub.load
+
+    def routed(repo_or_dir, model, *args, **kwargs):
+        return dinov2_hub_load(original, repo_or_dir, model, *args, **kwargs)
+
+    torch.hub.load = routed
+    try:
+        try:
+            return load_fn()
+        except Exception:
+            print(
+                "Local DINOv2 encoder did not accept the checkpoint; "
+                "loading it through torch.hub."
+            )
+            torch.hub.load = original
+            return load_fn()
+    finally:
+        torch.hub.load = original
+
+
 class MapAnything(nn.Module, PyTorchModelHubMixin):
     "Modular MapAnything model class that supports input of images & optional geometric modalities (multiple reconstruction tasks)."
 
@@ -96,12 +139,20 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
     def _from_pretrained(cls, **kwargs):
         """Load a full checkpoint without first fetching redundant encoder weights."""
         encoder_config = kwargs.get("encoder_config")
-        if encoder_config is not None and encoder_config.get("encoder_str") == "dinov2":
+        local_dinov2 = (
+            encoder_config is not None and encoder_config.get("encoder_str") == "dinov2"
+        )
+        if local_dinov2:
             encoder_config = encoder_config.copy()
             encoder_config["torch_hub_pretrained"] = False
             kwargs["encoder_config"] = encoder_config
 
-        return super()._from_pretrained(**kwargs)
+        def load_fn():
+            return super(MapAnything, cls)._from_pretrained(**kwargs)
+
+        if not local_dinov2:
+            return load_fn()
+        return load_mapanything_without_hub_dinov2(load_fn)
 
     def __init__(
         self,
