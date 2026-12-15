@@ -69,7 +69,8 @@ from calibrate_equirect_pano import (
     natural_sort_key,
     sampling_device,
     scene_output_dir,
-    write_faces,
+    station_batches,
+    write_face_batch,
 )
 from calibrate_n_perspective_images import run_calibration
 from helper import (
@@ -444,20 +445,16 @@ def split_and_calibrate(
     with tempfile.TemporaryDirectory(prefix="mapanything_split_") as split_tmp:
         split_dir = Path(split_tmp)
         print(f"Split faces: {split_dir}")
-        for station in stations:
-            chain = station["scan_index"]
-            chain_label = str(chain) if chain < 999999 else "none"
-            print(f"{station['image_path'].name} + {station['depth_path'].name}  scan {chain_label}")
+        batches = station_batches(stations, 10)
+        for batch_index, batch in enumerate(batches, start=1):
+            print(f"Splitting batch {batch_index}/{len(batches)} ({len(batch)} station(s))")
             loaded_faces.update(
-                write_faces(
-                    station["image_path"],
-                    station["depth_path"],
+                write_face_batch(
+                    batch,
                     split_dir,
                     face_size,
                     fov_deg,
                     num_faces,
-                    position=station["position"],
-                    heading_deg=station["heading"],
                     device=device,
                     clock=clock,
                 )

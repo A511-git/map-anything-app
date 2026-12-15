@@ -19,11 +19,14 @@ from calibrate_equirect_pano import (
     bilinear_depth,
     bilinear_rgb,
     bilinear_torch,
+    bilinear_torch_batch,
     build_sampling_maps,
     equirect_maps,
     face_directions,
     face_rays,
     lon_lat,
+    station_batches,
+    write_face_batch,
     write_faces,
 )
 
@@ -84,6 +87,100 @@ def test_sampling_maps_are_built_once_for_the_same_sizes(tmp_path, monkeypatch):
 
     assert calls["n"] == 1
     _SAMPLING_MAPS.clear()
+
+
+def test_batched_equirects_match_one_image_at_a_time():
+    rng = np.random.default_rng(4)
+    images = [rng.integers(0, 256, size=(6, 12, 3), dtype=np.uint8) for _ in range(2)]
+    depths = [rng.random((6, 12)).astype(np.float64) for _ in range(2)]
+    map_x, map_y = _maps(12, 6, (3, 2, 2))
+    map_x_t = torch.from_numpy(map_x)
+    map_y_t = torch.from_numpy(map_y)
+    rgb = bilinear_torch_batch(
+        torch.from_numpy(np.stack(images)),
+        map_x_t,
+        map_y_t,
+        round_to_uint8=True,
+    ).numpy()
+    sampled_depth = bilinear_torch_batch(
+        torch.from_numpy(np.stack(depths)),
+        map_x_t,
+        map_y_t,
+        round_to_uint8=False,
+    ).numpy()
+    for index, image in enumerate(images):
+        one = bilinear_torch(
+            torch.from_numpy(image), map_x_t, map_y_t, round_to_uint8=True
+        ).numpy()
+        assert np.array_equal(rgb[index], one)
+        one_depth = bilinear_torch(
+            torch.from_numpy(depths[index]), map_x_t, map_y_t, round_to_uint8=False
+        ).numpy()
+        assert np.allclose(sampled_depth[index], one_depth, rtol=0, atol=1e-6)
+
+
+def test_station_batches_group_ten_stations():
+    stations = [{"job_id": str(index)} for index in range(23)]
+    batches = station_batches(stations, 10)
+    assert [len(batch) for batch in batches] == [10, 10, 3]
+    assert batches[0][0]["job_id"] == "0"
+    assert batches[-1][-1]["job_id"] == "22"
+
+
+def test_write_face_batch_matches_single_station_and_releases_once(tmp_path, monkeypatch):
+    released = []
+    monkeypatch.setattr(
+        "calibrate_equirect_pano.release_cuda_cache",
+        lambda device: released.append(device.type),
+    )
+    rng = np.random.default_rng(5)
+    stations = []
+    singles = {}
+    for name, heading, height in (("wide", 0.0, 4), ("taller", 40.0, 6)):
+        image_path = tmp_path / f"{name}.jpg"
+        depth_path = tmp_path / f"{name}.npy"
+        image = rng.integers(0, 256, size=(height, height * 2, 3), dtype=np.uint8)
+        depth = rng.random((height, height * 2)).astype(np.float32)
+        Image.fromarray(image, mode="RGB").save(image_path)
+        np.save(depth_path, depth)
+        stations.append(
+            {
+                "image_path": image_path,
+                "depth_path": depth_path,
+                "position": np.array([1.0, 2.0, 3.0]),
+                "heading": heading,
+                "scan_index": 1,
+            }
+        )
+        for path, arrays in write_faces(
+            image_path,
+            depth_path,
+            tmp_path / "single",
+            face_size=4,
+            fov_deg=90.0,
+            num_faces=2,
+            position=np.array([1.0, 2.0, 3.0]),
+            heading_deg=heading,
+            device="cpu",
+        ).items():
+            singles[path.name] = arrays
+
+    released.clear()
+    batched = write_face_batch(
+        stations,
+        tmp_path / "batch",
+        face_size=4,
+        fov_deg=90.0,
+        num_faces=2,
+        device="cpu",
+    )
+
+    assert released == ["cpu"]
+    assert len(batched) == len(singles)
+    for path, (rgb, depth) in batched.items():
+        single_rgb, single_depth = singles[path.name]
+        assert np.array_equal(rgb, single_rgb)
+        assert np.array_equal(depth, single_depth)
 
 
 def test_write_faces_releases_the_cuda_cache(tmp_path, monkeypatch):

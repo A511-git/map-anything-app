@@ -469,6 +469,44 @@ def bilinear_torch(source, map_x, map_y, *, round_to_uint8: bool):
     return sampled
 
 
+def bilinear_torch_batch(sources, map_x, map_y, *, round_to_uint8: bool):
+    """Same sampler as bilinear_torch for a stack of equirects.
+
+    sources is (batch, height, width) or (batch, height, width, channels).
+    map_x and map_y are shared by every image in the stack.
+    """
+    import torch
+
+    batch, height, width = sources.shape[:3]
+    x0f = torch.floor(map_x)
+    y0f = torch.floor(map_y)
+    if round_to_uint8:
+        wx = (map_x - x0f).to(torch.float32)
+        wy = (map_y - y0f).to(torch.float32)
+        values = sources.to(torch.float32)
+    else:
+        wx = (map_x - x0f).to(torch.float64)
+        wy = (map_y - y0f).to(torch.float64)
+        values = sources.to(torch.float64)
+    if values.ndim == 4:
+        wx = wx.unsqueeze(0).unsqueeze(-1)
+        wy = wy.unsqueeze(0).unsqueeze(-1)
+    else:
+        wx = wx.unsqueeze(0)
+        wy = wy.unsqueeze(0)
+    x0 = torch.remainder(x0f.to(torch.int64), width).unsqueeze(0)
+    x1 = torch.remainder(x0 + 1, width)
+    y0 = y0f.to(torch.int64).clamp(0, height - 1).unsqueeze(0)
+    y1 = (y0 + 1).clamp(0, height - 1)
+    station = torch.arange(batch, device=values.device).view(batch, 1, 1, 1)
+    top = values[station, y0, x0] * (1.0 - wx) + values[station, y0, x1] * wx
+    bot = values[station, y1, x0] * (1.0 - wx) + values[station, y1, x1] * wx
+    sampled = top * (1.0 - wy) + bot * wy
+    if round_to_uint8:
+        return torch.clamp(torch.round(sampled), 0, 255).to(torch.uint8)
+    return sampled
+
+
 def prepare_depth(array: np.ndarray, path: Path) -> np.ndarray:
     depth = np.asarray(array)
     if depth.ndim == 3 and depth.shape[-1] == 1:
@@ -650,6 +688,174 @@ def write_faces(
     save_s = time.perf_counter() - save_started
     clock.lap(
         f"split {stem}  load {load_s:.2f}s  rays {rays_s:.2f}s  "
+        f"sample {sample_s:.2f}s  save {save_s:.2f}s  cache {cache_s:.2f}s"
+    )
+    return loaded
+
+
+def station_batches(stations: List[Dict[str, Any]], batch_size: int = 10) -> List[List[Dict[str, Any]]]:
+    """Split stations into groups of batch_size. The last group can be smaller."""
+    if batch_size < 1:
+        raise ValueError("batch_size must be at least 1.")
+    return [stations[start : start + batch_size] for start in range(0, len(stations), batch_size)]
+
+
+def write_face_batch(
+    stations: List[Dict[str, Any]],
+    intermediate_dir: Path,
+    face_size: int,
+    fov_deg: float,
+    num_faces: int,
+    device: Optional[str] = None,
+    clock: Optional[StepClock] = None,
+) -> Dict[Path, Tuple[np.ndarray, np.ndarray]]:
+    """Cut up to one batch of panoramas and free the CUDA cache once at the end.
+
+    Stations that share an image size and a depth size are sampled in one GPU pass.
+    """
+    import torch
+
+    if not stations:
+        return {}
+    if clock is None:
+        clock = StepClock()
+    started = time.perf_counter()
+    prepared_stations: List[Dict[str, Any]] = []
+    for station in stations:
+        image_path = station["image_path"]
+        depth_path = station["depth_path"]
+        with Image.open(image_path) as image:
+            equirect = np.array(image.convert("RGB"), dtype=np.uint8, copy=True)
+        if equirect.ndim != 3 or equirect.shape[2] != 3:
+            raise ValueError(f"{image_path.name} is not an RGB image.")
+        image_height, image_width = equirect.shape[:2]
+        require_equirect(image_width, image_height, image_path.name)
+        depth = np.ascontiguousarray(prepare_depth(np.load(depth_path), depth_path), dtype=np.float64)
+        depth_height, depth_width = depth.shape
+        require_equirect(depth_width, depth_height, depth_path.name)
+        position = station.get("position")
+        if position is None:
+            position = np.zeros(3, dtype=np.float64)
+        else:
+            position = np.asarray(position, dtype=np.float64).reshape(3)
+        prepared_stations.append(
+            {
+                "image_path": image_path,
+                "depth_path": depth_path,
+                "equirect": equirect,
+                "depth": depth,
+                "position": position,
+                "heading": float(station.get("heading") or 0.0),
+                "scan_index": station.get("scan_index"),
+                "image_width": image_width,
+                "image_height": image_height,
+                "depth_width": depth_width,
+                "depth_height": depth_height,
+            }
+        )
+    load_s = time.perf_counter() - started
+
+    torch_device = sampling_device(device)
+    groups: Dict[tuple, List[Dict[str, Any]]] = {}
+    group_order: List[tuple] = []
+    for item in prepared_stations:
+        key = (item["image_width"], item["image_height"], item["depth_width"], item["depth_height"])
+        if key not in groups:
+            groups[key] = []
+            group_order.append(key)
+        groups[key].append(item)
+
+    ray_started = time.perf_counter()
+    grouped_maps = {}
+    for key in group_order:
+        image_width, image_height, depth_width, depth_height = key
+        grouped_maps[key] = cached_sampling_maps(
+            face_size,
+            fov_deg,
+            num_faces,
+            image_width,
+            image_height,
+            depth_width,
+            depth_height,
+            torch_device,
+        )
+    rays_s = time.perf_counter() - ray_started
+
+    sample_started = time.perf_counter()
+    intrinsics = intrinsics_opencv(face_size, fov_deg)
+    directions = face_directions(num_faces)
+    for key in group_order:
+        items = groups[key]
+        maps = grouped_maps[key]
+        rgb = torch.from_numpy(np.stack([item["equirect"] for item in items])).to(torch_device)
+        depth_stack = torch.from_numpy(np.stack([item["depth"] for item in items])).to(torch_device)
+        face_rgb = bilinear_torch_batch(rgb, maps["color_x"], maps["color_y"], round_to_uint8=True)
+        radial = bilinear_torch_batch(depth_stack, maps["depth_x"], maps["depth_y"], round_to_uint8=False)
+        depth_z = radial / maps["rho"].unsqueeze(0)
+        depth_z = torch.nan_to_num(depth_z, nan=0.0, posinf=0.0, neginf=0.0)
+        depth_z = torch.where(depth_z > 0.0, depth_z, torch.zeros_like(depth_z)).to(torch.float32)
+        rgb_np = np.array(face_rgb.detach().cpu().numpy(), copy=True)
+        depth_np = np.array(depth_z.detach().cpu().numpy(), dtype=np.float32, copy=True)
+        for item, station_rgb, station_depth in zip(items, rgb_np, depth_np):
+            item["face_rgb"] = station_rgb
+            item["face_depth"] = station_depth
+        del rgb, depth_stack, face_rgb, radial, depth_z
+    if torch_device.type == "cuda":
+        torch.cuda.synchronize()
+    sample_s = time.perf_counter() - sample_started
+    cache_started = time.perf_counter()
+    release_cuda_cache(torch_device)
+    if torch_device.type == "cuda":
+        torch.cuda.synchronize()
+    cache_s = time.perf_counter() - cache_started
+
+    loaded: Dict[Path, Tuple[np.ndarray, np.ndarray]] = {}
+    save_started = time.perf_counter()
+    for item in prepared_stations:
+        stem = item["image_path"].stem
+        station_dir = intermediate_dir / stem
+        station_dir.mkdir(parents=True, exist_ok=True)
+        position = item["position"]
+        chain = item.get("scan_index")
+        chain_label = ""
+        if chain is not None:
+            chain_label = f"  scan {chain if chain < 999999 else 'none'}"
+        print(
+            f"{item['image_path'].name} + {item['depth_path'].name}{chain_label}\n"
+            f"  position [{position[0]:.3f}, {position[1]:.3f}, {position[2]:.3f}]  "
+            f"heading {item['heading']:.2f}"
+        )
+        station_rotation = front_rotation(item["heading"])
+        frames: List[Dict[str, Any]] = []
+        for index, (yaw_deg, pitch_deg, name) in enumerate(directions):
+            rotation = station_rotation @ face_rotation(yaw_deg, pitch_deg)
+            assert_rotation(rotation, f"{stem} face {index}")
+            face_image = station_dir / f"{stem}_{index}.jpg"
+            rgb = np.ascontiguousarray(item["face_rgb"][index])
+            face_depth = np.ascontiguousarray(item["face_depth"][index], dtype=np.float32)
+            Image.fromarray(rgb, mode="RGB").save(face_image, quality=95)
+            np.save(station_dir / f"{stem}_{index}.npy", face_depth)
+            loaded[face_image] = (rgb, face_depth)
+            frames.append(
+                {
+                    "index": index,
+                    "image": f"{index}.jpg",
+                    "intrinsicsImage": intrinsics,
+                    "cameraToWorld": column_major(rotation, position),
+                }
+            )
+            print(f"  {face_image.name}  {name}  yaw={yaw_deg:.1f}  pitch={pitch_deg:.1f}")
+        pose_path = station_dir / f"{stem}{POSE_JSON_SUFFIX}"
+        with pose_path.open("w", encoding="utf-8") as handle:
+            json.dump({"frames": frames}, handle, indent=2)
+            handle.write("\n")
+        print(f"  {pose_path.name}")
+    save_s = time.perf_counter() - save_started
+    first = stations[0]["image_path"].stem
+    last = stations[-1]["image_path"].stem
+    label = first if first == last else f"{first}..{last}"
+    clock.lap(
+        f"split batch {len(stations)} {label}  load {load_s:.2f}s  rays {rays_s:.2f}s  "
         f"sample {sample_s:.2f}s  save {save_s:.2f}s  cache {cache_s:.2f}s"
     )
     return loaded
