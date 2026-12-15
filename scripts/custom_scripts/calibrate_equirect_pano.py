@@ -278,6 +278,113 @@ def equirect_maps(
     return map_x, map_y
 
 
+_SAMPLING_MAPS: Dict[tuple, Dict[str, Any]] = {}
+
+
+def build_sampling_maps(
+    face_size: int,
+    fov_deg: float,
+    num_faces: int,
+    image_width: int,
+    image_height: int,
+    depth_width: int,
+    depth_height: int,
+    device,
+):
+    """Stack the face sample maps. Heading is not an input; the pose uses it later.
+
+    The math matches face_rays, lon_lat, and equirect_maps in float64.
+    """
+    import torch
+
+    half = face_size / 2.0
+    tan_half = float(np.tan(np.deg2rad(fov_deg) / 2.0))
+    columns = (
+        (torch.arange(face_size, dtype=torch.float64, device=device) + 0.5 - half) / half
+    ) * tan_half
+    rows = (
+        (torch.arange(face_size, dtype=torch.float64, device=device) + 0.5 - half) / half
+    ) * tan_half
+    grid_x, grid_y = torch.meshgrid(columns, rows, indexing="xy")
+    camera_rays = torch.stack([grid_x, grid_y, torch.ones_like(grid_x)], dim=-1)
+    rho = torch.sqrt(grid_x * grid_x + grid_y * grid_y + 1.0)
+    color_x = []
+    color_y = []
+    depth_x = []
+    depth_y = []
+    rhos = []
+    for yaw_deg, pitch_deg, _name in face_directions(num_faces):
+        local = torch.as_tensor(
+            face_rotation(yaw_deg, pitch_deg), dtype=torch.float64, device=device
+        )
+        front = camera_rays @ local.transpose(0, 1)
+        longitude = torch.atan2(front[..., 0], front[..., 2])
+        latitude_up = torch.atan2(
+            -front[..., 1], torch.hypot(front[..., 0], front[..., 2])
+        )
+        color_x.append(
+            torch.remainder((longitude / (2.0 * torch.pi) + 0.5) * image_width, image_width)
+        )
+        color_y.append(
+            ((0.5 - latitude_up / torch.pi) * image_height).clamp(0.0, image_height - 1.0)
+        )
+        depth_x.append(
+            torch.remainder((longitude / (2.0 * torch.pi) + 0.5) * depth_width, depth_width)
+        )
+        depth_y.append(
+            ((0.5 - latitude_up / torch.pi) * depth_height).clamp(0.0, depth_height - 1.0)
+        )
+        rhos.append(rho)
+    return {
+        "color_x": torch.stack(color_x),
+        "color_y": torch.stack(color_y),
+        "depth_x": torch.stack(depth_x),
+        "depth_y": torch.stack(depth_y),
+        "rho": torch.stack(rhos),
+    }
+
+
+def cached_sampling_maps(
+    face_size: int,
+    fov_deg: float,
+    num_faces: int,
+    image_width: int,
+    image_height: int,
+    depth_width: int,
+    depth_height: int,
+    device,
+):
+    """Reuse maps for the same face size, field of view, and image sizes."""
+    import torch
+
+    torch_device = torch.device(device)
+    key = (
+        face_size,
+        float(fov_deg),
+        num_faces,
+        image_width,
+        image_height,
+        depth_width,
+        depth_height,
+        torch_device.type,
+        torch_device.index,
+    )
+    found = _SAMPLING_MAPS.get(key)
+    if found is None:
+        found = build_sampling_maps(
+            face_size,
+            fov_deg,
+            num_faces,
+            image_width,
+            image_height,
+            depth_width,
+            depth_height,
+            torch_device,
+        )
+        _SAMPLING_MAPS[key] = found
+    return found
+
+
 def bilinear_rgb(image: np.ndarray, map_x: np.ndarray, map_y: np.ndarray) -> np.ndarray:
     height, width = image.shape[:2]
     x0 = np.floor(map_x).astype(np.int32)
@@ -458,20 +565,12 @@ def write_faces(
         f"  position [{position[0]:.3f}, {position[1]:.3f}, {position[2]:.3f}]  "
         f"heading {heading_deg:.2f}"
     )
+    torch_device = sampling_device(device)
     ray_started = time.perf_counter()
     prepared: List[Dict[str, Any]] = []
     for index, (yaw_deg, pitch_deg, name) in enumerate(face_directions(num_faces)):
-        camera_rays, front_rays, local = face_rays(face_size, fov_deg, yaw_deg, pitch_deg)
-        rotation = station_rotation @ local
+        rotation = station_rotation @ face_rotation(yaw_deg, pitch_deg)
         assert_rotation(rotation, f"{stem} face {index}")
-        longitude, latitude_up = lon_lat(front_rays)
-        color_x, color_y = equirect_maps(longitude, latitude_up, image_width, image_height)
-        depth_x, depth_y = equirect_maps(longitude, latitude_up, depth_width, depth_height)
-        rho = np.sqrt(
-            camera_rays[..., 0] * camera_rays[..., 0]
-            + camera_rays[..., 1] * camera_rays[..., 1]
-            + 1.0
-        )
         prepared.append(
             {
                 "index": index,
@@ -479,26 +578,28 @@ def write_faces(
                 "yaw_deg": yaw_deg,
                 "pitch_deg": pitch_deg,
                 "rotation": rotation,
-                "color_x": color_x,
-                "color_y": color_y,
-                "depth_x": depth_x,
-                "depth_y": depth_y,
-                "rho": rho,
             }
         )
+    maps = cached_sampling_maps(
+        face_size,
+        fov_deg,
+        num_faces,
+        image_width,
+        image_height,
+        depth_width,
+        depth_height,
+        torch_device,
+    )
     rays_s = time.perf_counter() - ray_started
 
-    torch_device = sampling_device(device)
     sample_started = time.perf_counter()
     equirect_t = torch.from_numpy(np.ascontiguousarray(equirect)).to(torch_device)
     depth_t = torch.from_numpy(np.ascontiguousarray(depth)).to(torch_device)
-    color_x = torch.from_numpy(np.stack([item["color_x"] for item in prepared])).to(torch_device)
-    color_y = torch.from_numpy(np.stack([item["color_y"] for item in prepared])).to(torch_device)
-    depth_x = torch.from_numpy(np.stack([item["depth_x"] for item in prepared])).to(torch_device)
-    depth_y = torch.from_numpy(np.stack([item["depth_y"] for item in prepared])).to(torch_device)
-    rho = torch.from_numpy(np.stack([item["rho"] for item in prepared])).to(
-        device=torch_device, dtype=torch.float64
-    )
+    color_x = maps["color_x"]
+    color_y = maps["color_y"]
+    depth_x = maps["depth_x"]
+    depth_y = maps["depth_y"]
+    rho = maps["rho"]
     face_rgb = bilinear_torch(equirect_t, color_x, color_y, round_to_uint8=True)
     radial = bilinear_torch(depth_t, depth_x, depth_y, round_to_uint8=False)
     depth_z = radial / rho
