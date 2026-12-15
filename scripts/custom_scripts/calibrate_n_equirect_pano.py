@@ -26,13 +26,13 @@ with the same images and the same poses.json. Only the depth .npy differs:
     output/cameras.json
     output/run.json
     output/poses.json
-    output/moge_face_scales.json
     output/map_intermediate/UwrTxNwMDP/UwrTxNwMDP_0.jpg
     output/map_intermediate/UwrTxNwMDP/UwrTxNwMDP_0.npy
     output/map_intermediate/UwrTxNwMDP/poses.json
     output/moge_intermediate/UwrTxNwMDP/UwrTxNwMDP_0.jpg
     output/moge_intermediate/UwrTxNwMDP/UwrTxNwMDP_0.npy
     output/moge_intermediate/UwrTxNwMDP/poses.json
+    output/moge_intermediate/moge_face_scales.json
 
 map_intermediate holds MapAnything's network depth. moge_intermediate holds
 the split depth scaled per face to that depth. The jpg and poses.json match.
@@ -212,6 +212,20 @@ def pack_map_station_faces(
             f"  {stem}/  depths={copied_depths}/{face_count}  "
             f"images={copied_images}/{face_count}  poses={poses_label}"
         )
+
+    if cameras_path.is_file():
+        for records in by_scene.values():
+            for camera in records:
+                image_name = str(camera.get("image") or "")
+                face_stem = Path(image_name).stem
+                scene_id = str(camera.get("scene") or face_stem.rsplit("_", 1)[0])
+                packed = map_dir / scene_id / f"{face_stem}.npy"
+                if packed.is_file():
+                    camera["depth"] = packed.relative_to(scene_dir).as_posix()
+        cameras_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    depth_dir = scene_dir / "depths"
+    if depth_dir.is_dir():
+        shutil.rmtree(depth_dir)
     return map_dir
 
 
@@ -373,7 +387,7 @@ def scale_moge_faces_to_mapanything(
                 "numFaces": len(face_scales),
             }
 
-    scales_path = scene_dir / "moge_face_scales.json"
+    scales_path = moge_dir / "moge_face_scales.json"
     with scales_path.open("w", encoding="utf-8") as handle:
         json.dump(report, handle, indent=2)
         handle.write("\n")

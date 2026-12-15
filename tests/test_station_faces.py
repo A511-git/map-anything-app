@@ -75,6 +75,7 @@ def test_pack_reads_nested_split_faces(tmp_path):
     map_poses = (scene / "map_intermediate" / stem / "poses.json").read_bytes()
     moge_poses = (scene / "moge_intermediate" / stem / "poses.json").read_bytes()
     assert map_poses == moge_poses
+    assert not (scene / "depths").exists()
 
 
 def test_scale_uses_each_face_and_keeps_full_resolution(tmp_path):
@@ -101,6 +102,8 @@ def test_scale_uses_each_face_and_keeps_full_resolution(tmp_path):
     assert report["faces"][f"{stem}_0"]["scale"] == 2.0
     assert report["faces"][f"{stem}_1"]["scale"] == 4.0
     assert report["stations"][stem]["medianScale"] == 3.0
+    assert (moge / "moge_face_scales.json").is_file()
+    assert not (scene / "moge_face_scales.json").exists()
 
 
 def test_scale_skips_thin_overlap_and_out_of_range(tmp_path):

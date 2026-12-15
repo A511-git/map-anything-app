@@ -33,13 +33,13 @@ output/pointcloud.ply
 output/cameras.json
 output/run.json
 output/poses.json
-output/moge_face_scales.json
 output/map_intermediate/UwrTxNwMDP/UwrTxNwMDP_0.jpg
 output/map_intermediate/UwrTxNwMDP/UwrTxNwMDP_0.npy
 output/map_intermediate/UwrTxNwMDP/poses.json
 output/moge_intermediate/UwrTxNwMDP/UwrTxNwMDP_0.jpg
 output/moge_intermediate/UwrTxNwMDP/UwrTxNwMDP_0.npy
 output/moge_intermediate/UwrTxNwMDP/poses.json
+output/moge_intermediate/moge_face_scales.json
 ```
 
 Default face count is 10 around the horizon, then the ceiling, then the floor. Face `0` looks at the station heading. The index goes up from there.
@@ -51,7 +51,7 @@ Default face count is 10 around the horizon, then the ceiling, then the floor. F
 | `run.json` | Checkpoint, device, and flags for that run. |
 | `map_intermediate/{station}/{station}_{id}.npy` | MapAnything network Z depth for that face. |
 | `moge_intermediate/{station}/{station}_{id}.npy` | Split depth, scaled per face to the MapAnything depth. The image and `poses.json` match `map_intermediate`. |
-| `moge_face_scales.json` | Per-face scale. `stations.*.medianScale` is only the median of those scales. It is not applied. |
+| `moge_intermediate/moge_face_scales.json` | Per-face scale. `stations.*.medianScale` is only the median of those scales. It is not applied. |
 | `poses.json` | A copy of `cameras.json` at the scene root. Each station folder also has its own `poses.json`. |
 
 All stations share that one world. `cameras.json` is the full set. Each `poses.json` is only that station's rows, with the same `cameraToWorld` values. The point cloud uses this frame too.
