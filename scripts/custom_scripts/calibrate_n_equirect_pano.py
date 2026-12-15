@@ -46,7 +46,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -178,6 +180,7 @@ def pack_map_station_faces(
             if scene_id:
                 by_scene.setdefault(scene_id, []).append(camera)
 
+    copy_tasks: List[Tuple[Path, Path, bool]] = []
     for station in stations:
         stem = station["job_id"]
         station_dir = map_dir / stem
@@ -188,7 +191,7 @@ def pack_map_station_faces(
             image_src = split_dir / stem / f"{stem}_{index}.jpg"
             image_dst = station_dir / f"{stem}_{index}.jpg"
             if image_src.is_file():
-                shutil.copy2(image_src, image_dst)
+                copy_tasks.append((image_src, image_dst, False))
                 copied_images += 1
             else:
                 print(f"  {stem}_{index}: face image missing; skipped")
@@ -200,7 +203,7 @@ def pack_map_station_faces(
                 ]
             )
             if depth_src is not None:
-                shutil.copy2(depth_src, station_dir / f"{stem}_{index}.npy")
+                copy_tasks.append((depth_src, station_dir / f"{stem}_{index}.npy", True))
                 copied_depths += 1
             else:
                 print(f"  {stem}_{index}: MapAnything depth missing; skipped")
@@ -213,6 +216,21 @@ def pack_map_station_faces(
             f"  {stem}/  depths={copied_depths}/{face_count}  "
             f"images={copied_images}/{face_count}  poses={poses_label}"
         )
+
+    def _transfer(task: Tuple[Path, Path, bool]) -> None:
+        src, dst, move_file = task
+        if move_file:
+            shutil.move(str(src), str(dst))
+        else:
+            shutil.copy2(src, dst)
+
+    io_workers = min(len(copy_tasks), max(1, os.cpu_count() or 4), 8)
+    if io_workers > 1:
+        with ThreadPoolExecutor(max_workers=io_workers) as pool:
+            list(pool.map(_transfer, copy_tasks))
+    else:
+        for task in copy_tasks:
+            _transfer(task)
 
     if cameras_path.is_file():
         for records in by_scene.values():
@@ -236,8 +254,11 @@ def pack_moge_station_faces(
     split_dir: Path,
     stations: List[Dict[str, Any]],
     face_count: int,
+    *,
+    copy_depths: bool = True,
 ) -> None:
     """Same station layout as map_intermediate. The .npy is still the split depth."""
+    copy_tasks: List[Tuple[Path, Path]] = []
     for station in stations:
         stem = station["job_id"]
         station_dir = moge_dir / stem
@@ -249,29 +270,38 @@ def pack_moge_station_faces(
             image_name = f"{stem}_{index}.jpg"
             image_src = map_station / image_name
             if image_src.is_file():
-                shutil.copy2(image_src, station_dir / image_name)
+                copy_tasks.append((image_src, station_dir / image_name))
                 copied_images += 1
             else:
                 print(f"  {stem}_{index}: face image missing; skipped")
 
-            depth_src = split_dir / stem / f"{stem}_{index}.npy"
-            if depth_src.is_file():
-                shutil.copy2(depth_src, station_dir / f"{stem}_{index}.npy")
-                copied_depths += 1
-            else:
-                print(f"  {stem}_{index}: split depth missing; skipped")
+            if copy_depths:
+                depth_src = split_dir / stem / f"{stem}_{index}.npy"
+                if depth_src.is_file():
+                    copy_tasks.append((depth_src, station_dir / f"{stem}_{index}.npy"))
+                    copied_depths += 1
+                else:
+                    print(f"  {stem}_{index}: split depth missing; skipped")
 
         poses_src = map_station / "poses.json"
         if poses_src.is_file():
-            shutil.copy2(poses_src, station_dir / "poses.json")
+            copy_tasks.append((poses_src, station_dir / "poses.json"))
             poses_label = "poses.json"
         else:
             poses_label = "missing"
             print(f"  {stem}/poses.json: MapAnything poses missing; skipped")
+        depth_note = f"  depths={copied_depths}/{face_count}" if copy_depths else ""
         print(
-            f"  {stem}/  depths={copied_depths}/{face_count}  "
-            f"images={copied_images}/{face_count}  poses={poses_label}"
+            f"  {stem}/{depth_note}  images={copied_images}/{face_count}  poses={poses_label}"
         )
+
+    io_workers = min(len(copy_tasks), max(1, os.cpu_count() or 4), 8)
+    if io_workers > 1:
+        with ThreadPoolExecutor(max_workers=io_workers) as pool:
+            list(pool.map(lambda pair: shutil.copy2(pair[0], pair[1]), copy_tasks))
+    else:
+        for src, dst in copy_tasks:
+            shutil.copy2(src, dst)
 
 
 def scale_face_depth(moge, ma, *, min_depth: float = 0.1, min_overlap: int = 100):
@@ -327,18 +357,20 @@ def scale_moge_faces_to_mapanything(
     face_count: int,
     *,
     moge_depths: Optional[Dict[str, np.ndarray]] = None,
+    ma_depths: Optional[Dict[str, np.ndarray]] = None,
     device: Optional[str] = None,
     min_depth: float = 0.1,
     min_overlap: int = 100,
 ) -> Dict[str, Any]:
     """Scale each MoGe face on the sampling device and write that .npy once."""
     import torch
+    import torch.nn.functional as F
 
     torch_device = sampling_device(device)
     report: Dict[str, Any] = {"faces": {}, "stations": {}}
+    entries: List[Dict[str, Any]] = []
     for station in stations:
         stem = station["job_id"]
-        face_scales: List[float] = []
         for index in range(face_count):
             key = f"{stem}_{index}"
             moge_path = moge_dir / stem / f"{key}.npy"
@@ -350,30 +382,127 @@ def scale_moge_faces_to_mapanything(
             else:
                 print(f"  {key}: MoGe face missing; skipped")
                 continue
-            if not ma_path.is_file():
+            if ma_depths is not None and key in ma_depths:
+                ma_np = ma_depths[key]
+            elif ma_path.is_file():
+                ma_np = np.load(ma_path)
+            else:
                 print(f"  {key}: MapAnything depth missing; skipped")
                 continue
+            entries.append(
+                {
+                    "stem": stem,
+                    "key": key,
+                    "moge_path": moge_path,
+                    "ma_path": ma_path,
+                    "moge_np": np.asarray(moge_np, dtype=np.float32),
+                    "ma_np": np.asarray(ma_np, dtype=np.float32),
+                }
+            )
 
+    save_tasks: List[Tuple[Path, np.ndarray]] = []
+    station_scales: Dict[str, List[float]] = {}
+    uniform_shapes = (
+        len(entries) > 1
+        and len({e["moge_np"].shape for e in entries}) == 1
+        and len({e["ma_np"].shape for e in entries}) == 1
+    )
+
+    if uniform_shapes:
+        moge_batch = torch.from_numpy(
+            np.ascontiguousarray(np.stack([e["moge_np"] for e in entries]))
+        ).to(device=torch_device, dtype=torch.float32)
+        ma_batch = torch.from_numpy(
+            np.ascontiguousarray(np.stack([e["ma_np"] for e in entries]))
+        ).to(device=torch_device, dtype=torch.float32)
+        if tuple(moge_batch.shape[-2:]) != tuple(ma_batch.shape[-2:]):
+            moge_resized = F.interpolate(
+                moge_batch.unsqueeze(1),
+                size=ma_batch.shape[-2:],
+                mode="bilinear",
+                align_corners=False,
+            ).squeeze(1)
+        else:
+            moge_resized = moge_batch
+
+        valid_mask = (
+            (ma_batch > min_depth)
+            & (moge_resized > min_depth)
+            & torch.isfinite(ma_batch)
+            & torch.isfinite(moge_resized)
+        )
+        overlaps = valid_mask.flatten(1).sum(dim=1).detach().cpu().tolist()
+
+        kept_indices: List[int] = []
+        scales_list: List[float] = []
+        moge_meds: List[float] = []
+        ma_meds: List[float] = []
+        for idx, overlap in enumerate(overlaps):
+            if overlap < min_overlap:
+                print(f"  {entries[idx]['key']}: scale skipped")
+                continue
+            v = valid_mask[idx]
+            ratio = ma_batch[idx][v] / moge_resized[idx][v]
+            scale_t = torch.quantile(ratio, 0.5)
+            scale_val = float(scale_t)
+            if not (0.05 < scale_val < 50.0):
+                print(f"  {entries[idx]['key']}: scale skipped")
+                continue
+            kept_indices.append(idx)
+            scales_list.append(scale_val)
+            moge_meds.append(float(torch.median(moge_resized[idx][v])))
+            ma_meds.append(float(torch.median(ma_batch[idx][v])))
+
+        if kept_indices:
+            idx_t = torch.as_tensor(kept_indices, device=torch_device, dtype=torch.long)
+            scale_t = torch.as_tensor(scales_list, device=torch_device, dtype=torch.float32).view(-1, 1, 1)
+            scaled_batch = moge_batch[idx_t] * scale_t
+            scaled_batch = torch.where(
+                torch.isfinite(scaled_batch) & (scaled_batch > 0.0),
+                scaled_batch,
+                torch.zeros_like(scaled_batch),
+            )
+            scaled_np = scaled_batch.detach().cpu().numpy().astype(np.float32)
+            for pos, idx in enumerate(kept_indices):
+                entry = entries[idx]
+                key = entry["key"]
+                stem = entry["stem"]
+                save_tasks.append((entry["moge_path"], scaled_np[pos]))
+                station_scales.setdefault(stem, []).append(scales_list[pos])
+                report["faces"][key] = {
+                    "scale": scales_list[pos],
+                    "overlap": int(overlaps[idx]),
+                    "mogeMedian": moge_meds[pos],
+                    "mapAnythingMedian": ma_meds[pos],
+                    "mapAnythingPath": str(entry["ma_path"]),
+                }
+                print(
+                    f"  {key}.npy  scale={scales_list[pos]:.4f}  "
+                    f"moge_med={moge_meds[pos]:.3f}  "
+                    f"ma_med={ma_meds[pos]:.3f}"
+                )
+    else:
+        for entry in entries:
+            key = entry["key"]
+            stem = entry["stem"]
             result = scale_face_depth(
-                torch.as_tensor(np.asarray(moge_np), device=torch_device),
-                torch.as_tensor(np.asarray(np.load(ma_path)), device=torch_device),
+                torch.as_tensor(entry["moge_np"], device=torch_device),
+                torch.as_tensor(entry["ma_np"], device=torch_device),
                 min_depth=min_depth,
                 min_overlap=min_overlap,
             )
             if result is None:
                 print(f"  {key}: scale skipped")
                 continue
-
             scaled = result["scaled"].detach().cpu().numpy().astype(np.float32)
-            moge_path.parent.mkdir(parents=True, exist_ok=True)
-            np.save(moge_path, scaled)
-            face_scales.append(result["scale"])
+            save_tasks.append((entry["moge_path"], scaled))
+            station_scales.setdefault(stem, []).append(result["scale"])
             report["faces"][key] = {
                 "scale": result["scale"],
                 "overlap": result["overlap"],
                 "mogeMedian": result["mogeMedian"],
                 "mapAnythingMedian": result["mapAnythingMedian"],
-                "mapAnythingPath": str(ma_path),
+                "mapAnythingPath": str(entry["ma_path"]),
             }
             print(
                 f"  {key}.npy  scale={result['scale']:.4f}  "
@@ -381,6 +510,22 @@ def scale_moge_faces_to_mapanything(
                 f"ma_med={result['mapAnythingMedian']:.3f}"
             )
 
+    def _save_scaled(task: Tuple[Path, np.ndarray]) -> None:
+        moge_path, arr = task
+        moge_path.parent.mkdir(parents=True, exist_ok=True)
+        np.save(moge_path, arr)
+
+    io_workers = min(len(save_tasks), max(1, os.cpu_count() or 4), 8)
+    if io_workers > 1:
+        with ThreadPoolExecutor(max_workers=io_workers) as pool:
+            list(pool.map(_save_scaled, save_tasks))
+    else:
+        for task in save_tasks:
+            _save_scaled(task)
+
+    for station in stations:
+        stem = station["job_id"]
+        face_scales = station_scales.get(stem, [])
         if face_scales:
             report["stations"][stem] = {
                 "medianScale": float(np.median(face_scales)),
@@ -442,6 +587,7 @@ def split_and_calibrate(
         f"at {face_size}px, {fov_deg:.1f} deg FOV."
     )
     loaded_faces: Dict[Path, Tuple[np.ndarray, np.ndarray]] = {}
+    ma_depths: Dict[str, np.ndarray] = {}
     with tempfile.TemporaryDirectory(prefix="mapanything_split_") as split_tmp:
         split_dir = Path(split_tmp)
         print(f"Split faces: {split_dir}")
@@ -457,6 +603,7 @@ def split_and_calibrate(
                     num_faces,
                     device=device,
                     clock=clock,
+                    save_depth_npy=False,
                 )
             )
 
@@ -478,13 +625,16 @@ def split_and_calibrate(
             ignore_pose_scale_inputs=ignore_pose_scale_inputs,
             correct_pose=False,
             loaded_faces=loaded_faces,
+            ma_depths_out=ma_depths,
             clock=clock,
         )
         print(f"Packing MapAnything faces -> {map_dir}")
         pack_map_station_faces(scene_dir, split_dir, stations, face_count)
         clock.lap("pack map_intermediate")
         print(f"Packing MoGe faces -> {moge_dir}")
-        pack_moge_station_faces(moge_dir, map_dir, split_dir, stations, face_count)
+        pack_moge_station_faces(
+            moge_dir, map_dir, split_dir, stations, face_count, copy_depths=False
+        )
         clock.lap("pack moge_intermediate")
 
     moge_depths = {path.stem: depth for path, (_rgb, depth) in loaded_faces.items()}
@@ -496,6 +646,7 @@ def split_and_calibrate(
         stations,
         face_count,
         moge_depths=moge_depths,
+        ma_depths=ma_depths,
         device=device,
     )
     clock.lap("scale moge faces")
