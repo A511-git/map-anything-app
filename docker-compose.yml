@@ -3,6 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: cli
     image: mapanything-pano-cli:latest
     container_name: mapanything_pano_cli
     environment:

@@ -1,0 +1,51 @@
+services:
+  mapanything-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: worker
+    image: mapanything-worker:latest
+    container_name: mapanything_worker
+    restart: unless-stopped
+    ipc: host
+    environment:
+      # Vessel Worker Blueprint (workers.md)
+      - API_URL=${API_URL:-http://localhost:5000}
+      - VESSEL_IP=${VESSEL_IP:-10.10.0.2}
+      - TASK_BASE_DIR=/tasks
+      - POLL_INTERVAL=2
+      - API_RETRY_INTERVAL=5
+      - HEARTBEAT_INTERVAL=5
+      - HOT_LOAD=true
+      - TORCH_COMPILE=auto
+      - TORCH_COMPILE_MODE=default
+      - IDLE_UNLOAD_POLLS=5
+      - RESIDUE_UNLOAD=false
+      - ACQUIRE_GPU_TRIES=5
+      - ACQUIRE_GPU_INTERVAL=10
+      # MapAnything defaults
+      - CHECKPOINT_DIR=/checkpoints
+      - MAP_DEVICE=cuda
+      - MAP_FOV=90
+      - MAP_NUM_FACES=10
+      - MAP_FACE_SIZE=1024
+      - MAP_SPLIT_BATCH=10
+      - MAP_DINO_BATCH=all
+      - MAP_MINIBATCH_SIZE=1
+      - MAP_VOXEL_SIZE=0.01
+      - MAP_MAX_DEPTH=50
+      - MAP_IGNORE_CALIBRATION=false
+      - MAP_IGNORE_DEPTH=false
+      - MAP_IGNORE_POSE=false
+      - MAP_IGNORE_DEPTH_SCALE=false
+      - MAP_IGNORE_POSE_SCALE=false
+    volumes:
+      - ./checkpoints:/checkpoints
+      - ./tasks:/tasks
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

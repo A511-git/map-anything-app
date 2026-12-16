@@ -72,5 +72,16 @@ COPY app.py /app/app.py
 RUN chmod +x /app/app.py \
     && mkdir -p /checkpoints /data/input /data/output
 
+FROM runtime AS cli
+
 ENTRYPOINT ["python", "/app/app.py"]
 CMD ["--help"]
+
+FROM runtime AS worker
+
+COPY worker.py /app/worker.py
+
+RUN cp /opt/venv/bin/python /opt/venv/bin/mapanything \
+    && mkdir -p /tasks
+
+ENTRYPOINT ["mapanything", "/app/worker.py"]

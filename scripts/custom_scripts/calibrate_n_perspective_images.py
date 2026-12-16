@@ -41,7 +41,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 repo_root = Path(__file__).resolve().parents[2]
 scripts_dir = Path(__file__).resolve().parent
@@ -524,6 +524,48 @@ def resolve_checkpoint(checkpoint_dir: Path, model_name: str, download=None) -> 
     return local
 
 
+def load_mapanything_model(
+    checkpoint_dir: Optional[Path] = None,
+    model_name: str = "facebook/map-anything",
+    device: Optional[str] = None,
+    *,
+    compile_model: bool = False,
+    compile_mode: str = "default",
+):
+    """Load MapAnything onto target device and optionally torch.compile hot submodules."""
+    import torch
+    from mapanything.models import MapAnything
+    from mapanything.utils.device import get_device
+
+    if checkpoint_dir is None:
+        checkpoint_dir = repo_root / "checkpoints"
+    checkpoint_path = resolve_checkpoint(checkpoint_dir, model_name)
+    if device is None:
+        device = get_device()
+    if str(device).startswith("cuda") and torch.cuda.is_available():
+        if hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision("high")
+    print(f"Using device: {device}")
+    print(f"Loading MapAnything from {checkpoint_path}")
+    model = MapAnything.from_pretrained(
+        checkpoint_path, local_files_only=True, map_location=str(device)
+    ).to(device)
+    model.eval()
+    if compile_model and hasattr(torch, "compile"):
+        for attr in ("encoder", "info_sharing"):
+            submod = getattr(model, attr, None)
+            if submod is None:
+                continue
+            try:
+                setattr(model, attr, torch.compile(submod, mode=compile_mode, dynamic=True))
+                print(f"Compiled model.{attr} (mode={compile_mode}, dynamic=True)")
+            except Exception as exc:
+                print(f"Warning: torch.compile failed for model.{attr}: {exc}")
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    return model
+
+
 def run_calibration(
     input_dir: Path,
     output_dir: Path,
@@ -544,6 +586,8 @@ def run_calibration(
     correct_pose: bool = False,
     loaded_faces: Optional[Dict[Path, Tuple[np.ndarray, np.ndarray]]] = None,
     ma_depths_out: Optional[Dict[str, np.ndarray]] = None,
+    model: Optional[Any] = None,
+    progress_callback: Optional[Callable[[int], None]] = None,
     clock=None,
 ) -> None:
     from helper import StepClock
@@ -552,7 +596,10 @@ def run_calibration(
         clock = StepClock()
     if checkpoint_dir is None:
         checkpoint_dir = repo_root / "checkpoints"
-    checkpoint_path = resolve_checkpoint(checkpoint_dir, model_name)
+    if model is None:
+        checkpoint_path = resolve_checkpoint(checkpoint_dir, model_name)
+    else:
+        checkpoint_path = checkpoint_dir
     clock.lap("checkpoint")
 
     import torch
@@ -633,19 +680,27 @@ def run_calibration(
     clock.lap("list views")
 
     device_requested = device
-    if device is None:
-        device = get_device()
-    if str(device).startswith("cuda") and torch.cuda.is_available():
-        if hasattr(torch, "set_float32_matmul_precision"):
-            torch.set_float32_matmul_precision("high")
-    print(f"Using device: {device}")
-    print(f"Loading MapAnything from {checkpoint_path}")
-    model = MapAnything.from_pretrained(
-        checkpoint_path, local_files_only=True, map_location=str(device)
-    ).to(device)
-    model.eval()
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
+    if model is None:
+        if device is None:
+            device = get_device()
+        if str(device).startswith("cuda") and torch.cuda.is_available():
+            if hasattr(torch, "set_float32_matmul_precision"):
+                torch.set_float32_matmul_precision("high")
+        print(f"Using device: {device}")
+        print(f"Loading MapAnything from {checkpoint_path}")
+        model = MapAnything.from_pretrained(
+            checkpoint_path, local_files_only=True, map_location=str(device)
+        ).to(device)
+        model.eval()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+    else:
+        if device is None:
+            try:
+                device = str(next(model.parameters()).device)
+            except StopIteration:
+                device = get_device()
+        print(f"Using preloaded model on device: {device}")
     clock.lap("load model")
 
     loaded_images: List[np.ndarray] = []
@@ -725,6 +780,8 @@ def run_calibration(
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     clock.lap("inference")
+    if progress_callback is not None:
+        progress_callback(75)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     depth_dir = output_dir / "depths"
@@ -880,6 +937,8 @@ def run_calibration(
         verbose=True,
     )
     clock.lap("point cloud")
+    if progress_callback is not None:
+        progress_callback(90)
 
     used = ["images"]
     if not ignore_calibration_inputs:

@@ -53,7 +53,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -562,6 +562,8 @@ def split_and_calibrate(
     ignore_pose_inputs: bool = False,
     ignore_depth_scale_inputs: bool = False,
     ignore_pose_scale_inputs: bool = False,
+    model: Optional[Any] = None,
+    progress_callback: Optional[Callable[[int], None]] = None,
 ) -> None:
     if face_size < 2:
         raise ValueError("--face_size must be at least 2.")
@@ -577,6 +579,8 @@ def split_and_calibrate(
     pairs = find_pairs(input_dir)
     stations = load_stations(input_dir, pairs)
     clock.lap("read jobdata and pair panoramas")
+    if progress_callback is not None:
+        progress_callback(10)
     scene_dir = scene_output_dir(output_dir, input_dir)
     scene_dir.mkdir(parents=True, exist_ok=True)
     map_dir = scene_dir / "map_intermediate"
@@ -609,6 +613,8 @@ def split_and_calibrate(
                     save_depth_npy=False,
                 )
             )
+        if progress_callback is not None:
+            progress_callback(25)
 
         run_calibration(
             input_dir=split_dir,
@@ -629,6 +635,8 @@ def split_and_calibrate(
             correct_pose=False,
             loaded_faces=loaded_faces,
             ma_depths_out=ma_depths,
+            model=model,
+            progress_callback=progress_callback,
             clock=clock,
         )
         print(f"Packing MapAnything faces -> {map_dir}")
@@ -657,6 +665,8 @@ def split_and_calibrate(
     shutil.copyfile(scene_dir / "cameras.json", poses_path)
     print(f"Saved poses -> {poses_path}")
     clock.lap("save poses")
+    if progress_callback is not None:
+        progress_callback(100)
 
 
 def main() -> None:
