@@ -30,6 +30,7 @@ _ENV_FLAGS = (
     ("MAP_NUM_FACES", "--num_faces", ()),
     ("MAP_FACE_SIZE", "--face_size", ()),
     ("MAP_DINO_BATCH", "--dino_batch", ()),
+    ("MAP_SPLIT_BATCH", "--split_batch", ()),
     ("MAP_MINIBATCH_SIZE", "--minibatch_size", ()),
     ("MAP_VOXEL_SIZE", "--voxel_size", ()),
     ("MAP_MAX_DEPTH", "--max_depth", ()),

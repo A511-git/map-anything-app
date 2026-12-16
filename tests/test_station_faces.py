@@ -17,6 +17,7 @@ from calibrate_n_equirect_pano import (
     pack_moge_station_faces,
     scale_face_depth,
     scale_moge_faces_to_mapanything,
+    split_and_calibrate,
 )
 
 
@@ -139,3 +140,23 @@ def test_scale_face_depth_matches_the_median_rule():
     expected = float(np.median((map_np[valid] / moge_np[valid]).astype(np.float32)))
     assert result["scale"] == pytest.approx(expected, rel=1e-5)
     assert np.allclose(result["scaled"].numpy(), moge_np * expected, rtol=1e-5)
+
+
+def test_split_batch_validation_and_env_flag(monkeypatch, tmp_path):
+    with pytest.raises(ValueError, match="--split_batch"):
+        split_and_calibrate(tmp_path, tmp_path / "out", split_batch=0)
+
+    repo_root = Path(__file__).resolve().parents[1]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    import app
+
+    monkeypatch.setenv("MAP_SPLIT_BATCH", "4")
+    argv = ["app.py"]
+    app._apply_env_flags(argv)
+    assert argv[argv.index("--split_batch") + 1] == "4"
+
+    argv_explicit = ["app.py", "--split_batch", "8"]
+    app._apply_env_flags(argv_explicit)
+    assert argv_explicit.count("--split_batch") == 1
+    assert argv_explicit[argv_explicit.index("--split_batch") + 1] == "8"

@@ -14,6 +14,7 @@ services:
       - MAP_NUM_FACES=10             # Horizon faces. Ceiling and floor are added after these.
       - MAP_FACE_SIZE=1024           # Square face side in pixels.
       - MAP_DINO_BATCH=all           # Every face in one DINOv2 forward. A number chunks them.
+      - MAP_SPLIT_BATCH=10           # Panoramas split per GPU batch.
       - MAP_MINIBATCH_SIZE=1         # Faces per dense-head pass. Raise when VRAM allows.
       - MAP_VOXEL_SIZE=0.01          # Meters. 1 cm cloud.
       - MAP_MAX_DEPTH=50             # Drop points farther than this, in meters.

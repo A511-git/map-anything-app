@@ -551,6 +551,7 @@ def split_and_calibrate(
     voxel_size: Optional[float] = 0.01,
     dense: bool = False,
     max_depth: Optional[float] = 50.0,
+    split_batch: int = 10,
     minibatch_size: int = 1,
     dino_batch: Optional[int] = None,
     model_name: str = "facebook/map-anything",
@@ -568,6 +569,8 @@ def split_and_calibrate(
         raise ValueError("--num_faces must be at least 2.")
     if not 0.0 < fov_deg < 180.0:
         raise ValueError("--fov must be greater than 0 and less than 180.")
+    if split_batch < 1:
+        raise ValueError("--split_batch must be at least 1.")
     assert_reference_geometry()
 
     clock = StepClock()
@@ -591,7 +594,7 @@ def split_and_calibrate(
     with tempfile.TemporaryDirectory(prefix="mapanything_split_") as split_tmp:
         split_dir = Path(split_tmp)
         print(f"Split faces: {split_dir}")
-        batches = station_batches(stations, 10)
+        batches = station_batches(stations, split_batch)
         for batch_index, batch in enumerate(batches, start=1):
             print(f"Splitting batch {batch_index}/{len(batches)} ({len(batch)} station(s))")
             loaded_faces.update(
@@ -715,6 +718,12 @@ def main() -> None:
         help="Maximum depth cutoff in meters (default: 50).",
     )
     parser.add_argument(
+        "--split_batch",
+        type=int,
+        default=10,
+        help="Number of panoramas to split per GPU batch (default: 10).",
+    )
+    parser.add_argument(
         "--minibatch_size",
         type=int,
         default=1,
@@ -774,6 +783,8 @@ def main() -> None:
         help="Inference device ('cuda', 'cpu', or auto-detect).",
     )
     args = parser.parse_args()
+    if args.split_batch < 1:
+        parser.error("--split_batch must be >= 1")
     if args.dino_batch is not None and args.dino_batch < 1:
         parser.error("--dino_batch must be >= 1")
     model_name = "facebook/map-anything-apache" if args.apache else "facebook/map-anything"
@@ -786,6 +797,7 @@ def main() -> None:
         voxel_size=None if args.dense else args.voxel_size,
         dense=args.dense,
         max_depth=args.max_depth,
+        split_batch=args.split_batch,
         minibatch_size=args.minibatch_size,
         dino_batch=args.dino_batch,
         model_name=model_name,
